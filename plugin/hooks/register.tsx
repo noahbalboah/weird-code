@@ -301,6 +301,9 @@ export const register: Register = on => {
       if (kind === 'text') answer += text
       return { kind, index: block, text }
     }
+    // Words after a tool call or a thought are a new message: the CLIs send a message in pieces and mark no end to it.
+    const gap = () =>
+      last !== 'thinking' || answer === '' || answer.endsWith('\n\n') ? '' : answer.endsWith('\n') ? '\n' : '\n\n'
     const done = () => ({ turnId: e.turnId, index: e.index, answer, toolUses: [], stopReason: 'end_turn' as const, usage: null })
 
     if (to.message === '') {
@@ -352,7 +355,7 @@ export const register: Register = on => {
             if (ev.kind === 'start') {
               const notes = [...(attempt > 0 ? ['new conversation'] : []), ...(mode === 'plan' ? ['read-only'] : [])]
               yield piece('text', header(label, ev.model ?? '', ev.effort ?? '', notes))
-            } else if (ev.kind === 'text') yield piece('text', body)
+            } else if (ev.kind === 'text') yield piece('text', gap() + body)
             else if (ev.kind === 'thought') yield piece('thinking', body)
             else if (ev.kind === 'tool') yield piece('thinking', `\n${body}\n`)
             else if (ev.kind === 'error')
