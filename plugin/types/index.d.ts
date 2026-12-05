@@ -1,10 +1,18 @@
-export type GrokState = 'running' | 'stuck' | 'done' | 'failed' | 'review' | 'shipped'
+export type AgentState = 'running' | 'stuck' | 'done' | 'failed' | 'review' | 'shipped'
 
-export type GrokPr = { number?: number; state?: string; url?: string }
+export type AgentPr = { number?: number; state?: string; url?: string }
 
-export type GrokTask = {
+export type AgentId = 'grok' | 'codex' | 'gemini'
+
+export type AgentTask = {
   name: string
-  state: GrokState
+  // Which coding agent runs it, its label ('Grok', 'Codex', 'Gemini'), the model asked for ('' for the CLI's own
+  // default) and the branch its worktree is on.
+  agent: AgentId
+  label: string
+  model: string
+  branch: string
+  state: AgentState
   running: boolean
   tokens: number
   events: number
@@ -25,7 +33,7 @@ export type GrokTask = {
   // The owning session was already told about this run.
   claimed: boolean
   limited: boolean
-  pr: GrokPr
+  pr: AgentPr
   repo: string
   dismissed: boolean
   // The Claude session that started the task; '' for one started outside Claude.
@@ -33,18 +41,18 @@ export type GrokTask = {
   worktree: string
 }
 
-export type GrokEntry = { kind: 'text' | 'thought' | 'tool'; body: string }
+export type AgentEntry = { kind: 'text' | 'thought' | 'tool'; body: string }
 
-export type GrokDetail = GrokTask & {
+export type AgentDetail = AgentTask & {
   brief: string
   meta: { [key: string]: string }
   diffstat: string
   stderr: string
   total: number
-  entries: GrokEntry[]
+  entries: AgentEntry[]
 }
 
-export type GrokDraft = {
+export type AgentDraft = {
   name: string
   repo: string
   brief: string
@@ -52,18 +60,21 @@ export type GrokDraft = {
   show: boolean
   model: string
   turns: string
+  agent: AgentId
 }
 
 declare module 'claude-code' {
   interface PluginState {
-    'grok-bridge': {
-      board: GrokTask[]
+    'weird-code': {
+      // Each agent's CLI, label and whether it is installed, from agent-watch.py --backends.
+      backends: { [agent: string]: { label: string; cli: string; model: string; installed: boolean } }
+      board: AgentTask[]
       error: string
       selected: string
-      detail: GrokDetail | null
+      detail: AgentDetail | null
       notice: string
       open: string[]
-      draft: GrokDraft
+      draft: AgentDraft
       bandOpen: boolean
       showArchived: boolean
       reviewSent: string[]

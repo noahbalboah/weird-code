@@ -1,13 +1,17 @@
 {
-  "name": "grok-bridge",
-  "owner": { "name": "noahbalboah" },
-  "metadata": { "description": "Delegate bounded coding tasks from Claude Code to Grok Build, and watch them from Claude" },
+  "name": "weird-code",
+  "owner": {
+    "name": "noahbalboah"
+  },
+  "metadata": {
+    "description": "Weir'd Code: delegate bounded coding tasks from Claude Code to Grok, Codex or Gemini, and watch them from Claude"
+  },
   "plugins": [
     {
-      "name": "grok-bridge",
-      "version": "0.9.0",
+      "name": "weird-code",
+      "version": "1.0.0",
       "source": "./plugin",
-      "description": "Hand bounded tasks to Grok Build headless (own worktree, sandboxed, no commits); list, watch, diff and stop them from Claude; live pane in the Claude app"
+      "description": "Hand bounded coding tasks to Grok Build, Codex or Gemini (Antigravity) headless: own worktree, sandboxed, no commits. Claude watches, reviews and lands them, with a live pane and hand-off cards in the chat."
     }
   ]
 }
