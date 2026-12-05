@@ -68,8 +68,6 @@ declare module 'claude-code' {
     'weird-code': {
       // Each agent's CLI, label and whether it is installed, from agent-watch.py --backends.
       backends: { [agent: string]: { label: string; cli: string; model: string; installed: boolean } }
-      // Each agent's logo SVG, read from the plugin's assets at session start.
-      logos: { [agent: string]: string }
       board: AgentTask[]
       error: string
       selected: string

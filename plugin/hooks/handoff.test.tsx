@@ -50,14 +50,7 @@ test('other tool calls and failed hand-offs keep the engine row alone', async ($
 })
 
 test('the hand-off row shows the agent logo where the surface draws SVG', async ($, on) => {
-  const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>OpenAI</title><path d="M0 0h24v24H0z"/></svg>'
-  on('state.get', (_, e, next) =>
-    e.key === 'board'
-      ? { value: { value: [TASK], version: 1 } }
-      : e.key === 'logos'
-        ? { value: { value: { codex: LOGO }, version: 1 } }
-        : next(e),
-  )
+  on('state.get', (_, e, next) => (e.key === 'board' ? { value: { value: [TASK], version: 1 } } : next(e)))
   const ui = await $.ui.mount({ ...call(TOOL, { name: 'fix-overflow', agent: 'codex' }), surface: 'desktop' })
   const logo = await ui.find({ type: 'Svg', alt: 'Codex' })
   expect(logo).toBeTruthy()
