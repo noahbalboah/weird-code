@@ -7,7 +7,7 @@ Formerly `grok-bridge`, which drove Grok Build only.
 - **MCP tools:** `agent_start`, `agent_list`, `agent_status`, `agent_diff`, `agent_followup`, `agent_stop`, `agent_archive`
 - **Skill:** `agent-delegate`, the pick an agent → brief → run → review the diff → land workflow
 - **Hand-off cards in the chat:** under each `agent_start` call, a card says which agent got the task and what it is doing now, and updates live. Click **Open ›** to see the task in the pane.
-- **Pane** (`/agents`): tasks grouped into **Running**, **Needs review**, **PR open** and **Shipped** (a task moves on by itself when its `<agent>/<name>` PR opens and merges; **Archive** hides any other finished task), each with its agent, a live icon (spinner, ⚠ needs a look, ✓ ready, ✕ failed, merged), elapsed time, lines changed (+/− with a bar), tokens, what it is doing right now, and its PR. Click a task for its details:
+- **Pane** (`/weird`): tasks grouped into **Running**, **Needs review**, **PR open** and **Shipped** (a task moves on by itself when its `<agent>/<name>` PR opens and merges; **Archive** hides any other finished task), each with its agent, a live icon (spinner, ⚠ needs a look, ✓ ready, ✕ failed, merged), elapsed time, lines changed (+/− with a bar), tokens, what it is doing right now, and its PR. Click a task for its details:
   - **Stop**, **Ask Claude to review** (sends Claude a review prompt), **Clean up worktree** after the PR merges;
   - **Follow up**: type a correction and the same agent gets one more run on the same worktree;
   - brief, changed files, and a transcript whose tool calls fold into expandable groups.

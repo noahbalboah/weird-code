@@ -245,7 +245,7 @@ function blocks(entries: AgentEntry[]): Block[] {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'agents', description: "Open the Weir'd Code agent pane" })
+    await $.command.register({ name: 'weird', description: "Open the Weir'd Code agent pane" })
     await update($, selected, () => '')
     const b = await run($, ['--backends'])
     if (b.exitCode === 0) await update($, backends, () => JSON.parse(b.stdout))
@@ -887,7 +887,7 @@ export const register: Register = on => {
     )
   })
 
-  on('command.run', { command: 'agents' }, async $ => {
+  on('command.run', { command: 'weird' }, async $ => {
     await pick($, '')
     await $.ui.open({ id: PANE, title: TITLE })
 
