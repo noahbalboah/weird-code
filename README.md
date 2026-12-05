@@ -25,6 +25,32 @@ Formerly `grok-bridge`, which drove Grok Build only.
 
 The plugin only claims what each CLI enforces. With Codex and Gemini the "no commits, stay in the worktree" rules come from the sandbox and the prompt, not from a deny list.
 
+## Talk to an agent in the chat
+
+Start a prompt with `@grok`, `@codex` or `@gemini` and that agent answers it, in the same chat:
+
+```
+@grok fix the overflow in the header
+```
+
+- **It works in place.** The agent runs in the folder the chat is in, with its own tools, and may edit files. It asks no permission; its own sandbox is the limit. Nothing is committed: you or Claude commit.
+- **Its reply is the chat's reply.** Claude is not called for that turn. The reply starts with the agent's name and model, shows what it is doing while it works, and ends with the files it changed, its tokens and the time taken.
+- **It remembers.** A later `@grok` resumes Grok's own conversation for this chat, and is told what was said in the chat since its last reply. The first one gets the conversation so far (the newest 60,000 characters).
+- **Claude sees it.** The reply is an ordinary message in the transcript, so Claude knows what the agent said when you go back to typing without an `@`.
+- **Stop** on the turn stops the agent.
+- **Plan mode** runs the agent read-only.
+- One agent works in a project at a time.
+
+What each CLI enforces in place, which is less than in a worktree task because your real files are there:
+
+| | Reading `.env*` | Commits, pushes, `gh`, deploys | Writes |
+|---|---|---|---|
+| Grok | blocked (deny rule) | blocked (deny rules) | its `workspace` sandbox |
+| Codex | asked not to, in the prompt | asked not to (its sandbox has the network off) | `workspace-write`: the project and `/tmp` |
+| Gemini | asked not to, in the prompt | asked not to | terminal commands in its OS sandbox |
+
+This needs the hooks module, which Claude Code loads in the CLI, the desktop Code tab and VS Code. In a remote SSH, WSL or cloud session `@grok` is plain text to Claude. `/rewind` does not undo an agent's edits; the reply lists the files it touched.
+
 ## Hands-off review
 
 When a run exits (finished, failed, or out of turns), the session that started it hears about it by itself about a minute later, so a follow-up sent in that minute still wins: it claims the run (a lock file per run, so it is told once) and gets a message of its own with why the run stopped, the end of the agent's own words, the diffstat and a review prompt. The exit file decides it, not the session's memory, so a run that ended while the plugin reloaded, or within six hours before the session opened, is still reported. Orchestrators never need to poll for the exit file. Claude then checks the diff, runs the checks, and opens the PR, sends one follow-up, or archives it. `GROK_AUTO_REVIEW=0` turns this off. On the board each card in **Needs review** says why: the turn limit it hit, its exit code (with the agent's own error for Codex and Gemini), the watchdog, or a diff nobody has reviewed yet. A run that writes nothing for `GROK_IDLE_LIMIT` seconds (default 1800) is stopped by a watchdog, so a hung run still reaches review.
@@ -76,6 +102,12 @@ The names keep their `GROK_` prefix from grok-bridge so existing settings keep w
 ```bash
 python3 -m unittest discover plugin/tests
 ```
+
+```bash
+claude plugin test plugin
+```
+
+`python3 plugin/tests/e2e_chat.py <agent> <a git checkout>` checks `@agent` end to end by hand: it runs the real CLI in a headless Claude Code session (a first turn, a follow-up from the agent's memory, and a stop that must leave no process).
 
 ## Safety notes
 
