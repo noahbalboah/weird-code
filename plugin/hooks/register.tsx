@@ -65,6 +65,12 @@ const dur = (s: number) =>
 const kilo = (n: number) => (n < 1000 ? `${n}` : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(1)}M`)
 const today = (tasks: AgentTask[], now: number) =>
   tasks.filter(t => now - t.started < 86400).reduce((sum, t) => sum + t.tokens, 0)
+// A run's time as T3 Code shows it: 58s, 1m 58s, 2h 5m.
+const clockTime = (s: number) =>
+  s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
+// The state dot on a hand-off row's logo, ringed in the row's background so it reads over any logo.
+const dot = (c: string) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5" fill="${c}" stroke="#141414" stroke-width="2"/></svg>`
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 
 // Sizes on a Box are cells; an Svg is measured in CSS pixels, so every glyph is an Svg. SMIL (the spinner) plays only
@@ -158,6 +164,12 @@ function refresh($: EngineInterface): Promise<void> {
         refreshAgain = false
         await refreshOnce($)
       } while (refreshAgain)
+    } catch (err) {
+      // A rejected engine call (a timed-out run, a refused write) shows in the pane instead of vanishing.
+      const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+      await update($, error, () => `refresh failed at ${new Date().toLocaleTimeString()}: ${msg}`.slice(0, 200)).catch(
+        () => undefined,
+      )
     } finally {
       refreshFlight = null
     }
@@ -245,6 +257,13 @@ export const register: Register = on => {
     void refresh($)
     $.clock.every(5000, () => void refresh($))
 
+    return next(e)
+  })
+
+  // Every change of the session's state (a turn starting or ending, a prompt waiting) refreshes too, so a run that
+  // ended is reported when the session goes idle even if the timer has stopped firing.
+  on('session.state', async ($, e, next) => {
+    void refresh($)
     return next(e)
   })
 
@@ -700,50 +719,65 @@ export const register: Register = on => {
     const { tool, input, isErrored, isRunning } = e.props
     if (!tool.startsWith('mcp__plugin_weird-code_') || !tool.endsWith('__agent_start')) return next(e)
     const row = await next(e)
-    const args = (input ?? {}) as { name?: unknown; agent?: unknown }
+    const args = (input ?? {}) as { name?: unknown; agent?: unknown; title?: unknown }
     if (isErrored || isRunning || typeof args.name !== 'string') return row
     const name = args.name
     const t = (await read($, board)).find(x => x.name === name)
     const agentName = t?.label ?? AGENT_LABEL[typeof args.agent === 'string' ? args.agent : 'grok'] ?? 'Agent'
     const els = $.ui.resolve(e)
     const { Box, Text, Button } = els
-    // Not every surface draws an Svg; there the card goes without its icons.
+    // Not every surface draws an Svg; there the row goes without the logo and its dot.
     const Svg = 'Svg' in els ? els.Svg : undefined
     const agentId = t?.agent ?? (typeof args.agent === 'string' ? args.agent : 'grok')
     const mark = (await read($, logos))[agentId]
     const state: AgentState = t?.state ?? 'running'
-    const detail = !t
-      ? 'Starting…'
-      : t.running
-        ? `${LABEL[state]} · ${dur(t.elapsed)}${t.activity ? ` · ${short(t.activity, 60)}` : ''}`
-        : `${LABEL[state]}${t.why && state !== 'shipped' && state !== 'review' ? ` · ${t.why}` : ''}`
+    const title = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : name
+    const status = !t ? 'Starting' : state === 'failed' && t.why ? `${LABEL[state]} · ${t.why}` : LABEL[state]
+    const time = t && t.elapsed > 0 ? clockTime(t.elapsed) : ''
+    const open = async () => {
+      await pick($, name)
+      await $.ui.open({ id: PANE, title: TITLE })
+    }
+    // One row, as T3 Code draws a hand-off: the agent's logo with a dot in the state's colour, the title over the
+    // state, and the run's time with a chevron that opens it in the pane.
     return (
-      <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="#2e2e2e" backgroundColor="#202020" paddingX="sm">
-        {row}
-        <Box flexDirection="row" alignItems="center" gap="sm">
-          {Svg && (
-            <Svg source={glyph(state)} alt={LABEL[state]} width={14} height={14} isInteractive={state === 'running' ? true : undefined} />
-          )}
-          {Svg && mark && <Svg source={mark} alt={agentName} width={16} height={16} />}
-          <Box flexGrow={1} flexDirection="column">
-            <Text weight="semibold">
-              Handed to {agentName} · {name}
-            </Text>
-            <Text dimColor size="footnote" wrap="truncate-end">
-              {detail}
-            </Text>
+      <Box
+        key={`handoff-row-${name}`}
+        flexDirection="row"
+        alignItems="center"
+        gap="sm"
+        paddingX="sm"
+        paddingY="xs"
+        borderStyle="round"
+        borderColor="#2a2a2a"
+        backgroundColor="#141414"
+        hover={{ backgroundColor: '#1c1c1c' }}
+      >
+        {Svg && (
+          <Box position="relative" width={30} height={30} flexShrink={0} alignItems="center" justifyContent="center">
+            {mark ? (
+              <Svg source={mark} alt={agentName} width={26} height={26} />
+            ) : (
+              <Svg source={glyph(state)} alt={LABEL[state]} width={20} height={20} />
+            )}
+            <Box position="absolute" right={0} bottom={0}>
+              <Svg source={dot(COLOR[state])} alt={LABEL[state]} width={11} height={11} />
+            </Box>
           </Box>
-          <Button
-            key={`handoff-${name}`}
-            plain
-            onPress={async () => {
-              await pick($, name)
-              await $.ui.open({ id: PANE, title: TITLE })
-            }}
-          >
-            Open ›
+        )}
+        <Box flexGrow={1} flexShrink={1} flexDirection="column">
+          <Button key={`handoff-${name}`} label={`Open ${title}`} plain onPress={open}>
+            <Text weight="semibold" wrap="truncate-end">
+              {title}
+            </Text>
           </Button>
+          <Text dimColor size="footnote" wrap="truncate-end">
+            {Svg ? status : `${agentName} · ${status}`}
+          </Text>
         </Box>
+        <Button key={`handoff-go-${name}`} label={`Open ${title}`} plain dimColor onPress={open}>
+          {time ? `${time}  ›` : '›'}
+        </Button>
       </Box>
     )
   })

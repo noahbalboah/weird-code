@@ -113,6 +113,8 @@ TOOLS = {
                     {'name': {'type': 'string', 'description': 'A lowercase slug, unique across tasks.'},
                      'repo': {'type': 'string', 'description': 'Absolute path to a git checkout with an origin remote.'},
                      'brief': S,
+                     'title': {'type': 'string', 'description': 'A short human title for the chat\'s hand-off row, '
+                               'such as "Native: controller window navigation". Defaults to the name.'},
                      'agent': {'type': 'string', 'enum': list(W.AGENTS), 'description': 'Default grok.'},
                      'model': {'type': 'string', 'description': "Leave unset for the agent's default."},
                      'max_turns': {'type': 'integer', 'description': 'Grok only; leave unset for the default.'}},
@@ -143,7 +145,7 @@ for line in sys.stdin:
         continue  # notifications
     if m == 'initialize':
         reply(i, {'protocolVersion': p.get('protocolVersion', '2025-06-18'), 'capabilities': {'tools': {}},
-                  'serverInfo': {'name': 'weird-code', 'version': '1.1.0'}})
+                  'serverInfo': {'name': 'weird-code', 'version': '1.2.0'}})
     elif m == 'ping':
         reply(i, {})
     elif m == 'tools/list':

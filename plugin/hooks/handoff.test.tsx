@@ -19,18 +19,20 @@ test('an agent_start call gets a hand-off card that follows the task, on every s
   // Seeds the board; every other value is the kit's own.
   on('state.get', (_, e, next) => (e.key === 'board' ? { value: { value: [TASK], version: 1 } } : next(e)))
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
-    const ui = await $.ui.mount({ ...call(TOOL, { name: 'fix-overflow', agent: 'codex', repo: '/r', brief: 'b' }), surface })
-    expect((await ui.find({ type: 'Text', text: /Handed to/ }))?.text).toBe('Handed to Codex · fix-overflow')
-    expect((await ui.find({ type: 'Text', text: /Running/ }))?.text).toBe('Running · 1m · $ npm test')
+    const input = { name: 'fix-overflow', title: 'Fix the overflow', agent: 'codex', repo: '/r', brief: 'b' }
+    const ui = await $.ui.mount({ ...call(TOOL, input), surface })
+    expect((await ui.find({ type: 'Text', text: /Fix the overflow/ }))?.text).toBe('Fix the overflow')
+    expect((await ui.find({ type: 'Text', text: /Running/ }))?.text).toMatch(/Running$/)
+    expect((await ui.find({ type: 'Button', key: 'handoff-go-fix-overflow' }))?.text).toBe('1m 15s  ›')
     expect(await ui.find({ type: 'Button', key: 'handoff-fix-overflow' })).toBeTruthy()
     await ui.unmount()
   }
 })
 
-test('a hand-off whose task is not on the board yet says it is starting', async $ => {
+test('a hand-off whose task is not on the board yet says it is starting, titled by its name', async $ => {
   const ui = await $.ui.mount({ ...call(TOOL, { name: 'new-task', agent: 'gemini' }), surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /Handed to/ }))?.text).toBe('Handed to Gemini · new-task')
-  expect((await ui.find({ type: 'Text', text: /Starting/ }))?.text).toBe('Starting…')
+  expect((await ui.find({ type: 'Text', text: /new-task/ }))?.text).toBe('new-task')
+  expect((await ui.find({ type: 'Text', text: /Starting/ }))?.text).toBe('Starting')
   await ui.unmount()
 })
 
@@ -42,12 +44,12 @@ test('other tool calls and failed hand-offs keep the engine row alone', async ($
   for (const props of [call('Bash', { command: 'ls' }), { ...call(TOOL, { name: 'x' }), props: { ...call(TOOL, { name: 'x' }).props, isErrored: true } }]) {
     const ui = await $.ui.mount({ ...props, surface: 'desktop' })
     expect((await ui.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
-    expect(await ui.find({ type: 'Text', text: /Handed to/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Button', key: 'handoff-x' })).toBeFalsy()
     await ui.unmount()
   }
 })
 
-test('the hand-off card shows the agent logo where the surface draws SVG', async ($, on) => {
+test('the hand-off row shows the agent logo where the surface draws SVG', async ($, on) => {
   const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>OpenAI</title><path d="M0 0h24v24H0z"/></svg>'
   on('state.get', (_, e, next) =>
     e.key === 'board'
