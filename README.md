@@ -4,7 +4,7 @@ A Claude Code plugin that hands bounded coding tasks to other coding agents (Gro
 
 Formerly `grok-bridge`, which drove Grok Build only.
 
-- **MCP tools:** `agent_start`, `agent_list`, `agent_status`, `agent_diff`, `agent_followup`, `agent_stop`, `agent_archive`
+- **MCP tools:** `agent_start`, `agent_list`, `agent_status`, `agent_diff`, `agent_followup`, `agent_stop`, `agent_archive`, `agent_setup`
 - **Skill:** `agent-delegate`, the pick an agent → brief → run → review the diff → land workflow
 - **Hand-off cards in the chat:** under each `agent_start` call, a card says which agent got the task and what it is doing now, and updates live. Click **Open ›** to see the task in the pane.
 - **Pane** (`/weird`): tasks grouped into **Running**, **Needs review**, **PR open** and **Shipped** (a task moves on by itself when its `<agent>/<name>` PR opens and merges; **Archive** hides any other finished task), each with its agent, a live icon (spinner, ⚠ needs a look, ✓ ready, ✕ failed, merged), elapsed time, lines changed (+/− with a bar), tokens, what it is doing right now, and its PR. Click a task for its details:
@@ -62,15 +62,16 @@ When a run exits (finished, failed, or out of turns), the session that started i
 1. Creates `<repo>/.worktrees/<agent>-<name>` on a new branch `<agent>/<name>`, from `$GROK_BASE`, else the repo's `git config grok.base`, else the remote's default branch, else `origin/main`. A repo whose work lands on another branch than its default sets it once: `git -C <repo> config grok.base origin/integration`.
 2. Runs the agent's CLI there headless, sandboxed as in the table above, with no approval prompts it could not answer, and a rule to stay in the worktree, never commit, and finish with a summary.
 3. Puts the worktree's `.git` link back with `git worktree repair` if the run pointed it anywhere else (`--cleanup` does the same before it removes a worktree).
-4. Streams the agent's events to `~/.local/state/grok-tasks/<name>/events.ndjson`, and writes `exit` and `diffstat` when the run ends. (The folder keeps its old name so tasks from grok-bridge stay on the board.)
+4. Adds `.worktrees/` to the clone's own `.git/info/exclude`, so the worktrees stay out of the checkout's `git status` (nothing tracked changes).
+5. Streams the agent's events to `~/.local/state/grok-tasks/<name>/events.ndjson`, and writes `exit` and `diffstat` when the run ends. (The folder keeps its old name so tasks from grok-bridge stay on the board.)
 
-The agent never commits. You, or Claude, review `agent_diff`, run the checks, commit and open the PR.
+The agent never commits. You, or Claude, review `agent_diff` (staged and unstaged changes against `HEAD`, and new files in full), run the checks, commit and open the PR.
 
 ## Requirements
 
-- [Claude Code](https://claude.com/claude-code). The pane and the hand-off cards need the desktop app; the tools and skill work anywhere.
+- [Claude Code](https://claude.com/claude-code) 2.1.287 or later. The pane and the hand-off cards need the desktop app; the tools and skill work anywhere. The pane, the cards and `@agent` do not run in SSH or WSL sessions, and cloud sessions do not load the plugin.
 - At least one agent CLI on your PATH, signed in: `grok`, `codex` or `agy`.
-- `python3` and `git`.
+- `python3` and `git`. `gh`, signed in, lets the board show each task's pull request.
 - macOS or Linux; the sandboxes use the OS sandbox.
 
 ## Install
@@ -83,7 +84,7 @@ claude plugin marketplace add noahbalboah/weird-code
 claude plugin install weird-code@weird-code
 ```
 
-Then restart Claude Code, or run `/reload-plugins`. Coming from grok-bridge: uninstall `grok-bridge@grok-bridge` first; your tasks carry over.
+Then restart Claude Code, or run `/reload-plugins`, and run `/weird-setup`: it checks `git`, `gh` and each agent CLI (installed, signed in, and the models the account offers) and says what to run for anything missing. Claude can run the same check with `agent_setup`, and `python3 plugin/bin/agent-watch.py --doctor` prints it in a terminal. Coming from grok-bridge: uninstall `grok-bridge@grok-bridge` first; your tasks carry over.
 
 ## Settings
 
@@ -111,7 +112,7 @@ claude plugin test plugin
 
 ## Safety notes
 
-The deny lists and sandboxes are guard rails, not a security boundary against a hostile model: a headless run executes commands without asking. Point it only at repos you'd let an agent edit, keep briefs bounded, and always review the diff before you commit. Task state, transcripts included, stays local in `~/.local/state/grok-tasks/`.
+The deny lists and sandboxes are guard rails, not a security boundary against a hostile model: a headless run executes commands without asking. Grok's deny list matches the command as written, so `git commit` is refused but the same thing spelled another way is not, and it stops the file-read tool on `.env` files, not a shell command that prints one. Keep secrets out of any folder an agent works in. The first `@agent` in a chat sends that agent's provider up to 60,000 characters of the conversation so far. Point it only at repos you'd let an agent edit, keep briefs bounded, and always review the diff before you commit. Task state, transcripts included, stays local in `~/.local/state/grok-tasks/`.
 
 ## License
 

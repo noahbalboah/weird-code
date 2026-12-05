@@ -19,7 +19,7 @@ def need(args, key):
 
 def task_name(args):
     name = need(args, 'name')
-    if not W.NAME.match(name) or not os.path.isdir(os.path.join(W.ROOT, name)):
+    if not W.is_task(name):
         raise ValueError(f'no task named {name}')
     return name
 
@@ -61,9 +61,16 @@ def t_diff(a):
     wt = W.meta_of(os.path.join(W.ROOT, name)).get('worktree')
     if not wt or not os.path.isdir(wt):
         return 'no worktree for ' + name
-    stat = subprocess.run(['git', '-C', wt, 'status', '--short'], capture_output=True, text=True).stdout
-    diff = subprocess.run(['git', '-C', wt, 'diff'], capture_output=True, text=True).stdout
+    git = lambda *args: subprocess.run(['git', '-C', wt, *args], capture_output=True, text=True, errors='replace').stdout
     limit = int(a.get('max_chars', 20000))
+    stat = git('status', '--short')
+    # Against HEAD, so what the agent staged is here too; then each new file whole, which `git diff` leaves out.
+    diff = git('diff', 'HEAD')
+    for f in git('ls-files', '--others', '--exclude-standard', '-z').split('\0'):
+        if len(diff) > limit:
+            break
+        if f:
+            diff += git('diff', '--no-index', '--', '/dev/null', f)
     return stat + '\n' + (diff[:limit] + ('\n... (truncated)' if len(diff) > limit else ''))
 
 
@@ -84,6 +91,10 @@ def t_start(a):
             f'stops this session gets a message with the outcome: do not poll or wait on it.')
 
 
+def t_setup(a):
+    return W.doctor()
+
+
 def t_stop(a):
     return watch('--stop', task_name(a))
 
@@ -101,9 +112,13 @@ NAME = {'type': 'string', 'description': 'The task name, as given to agent_start
 TOOLS = {
     'agent_list': (t_list, 'List the agents (installed or not) and every task with its agent, state, event count and '
                    'idle time.', {}, []),
+    'agent_setup': (t_setup, 'The setup check: git, gh and each agent CLI (installed, version, signed in, and the '
+                    'models its account offers), with what to run for anything missing. Use it to walk someone '
+                    'through setting the plugin up, or when a task fails to start.', {}, []),
     'agent_status': (t_status, "One task's agent, state and why, metadata, diffstat, stderr tail and the end of the "
                      "agent's own words.", {'name': NAME, 'tail_chars': {'type': 'integer'}}, ['name']),
-    'agent_diff': (t_diff, "The uncommitted diff the agent left in its worktree (review this; never trust the summary).",
+    'agent_diff': (t_diff, "Everything uncommitted the agent left in its worktree: staged and unstaged changes and new "
+                   "files in full (review this; never trust the summary).",
                    {'name': NAME, 'max_chars': {'type': 'integer'}}, ['name']),
     'agent_start': (t_start, 'Hand a bounded task to a coding agent: a new worktree <repo>/.worktrees/<agent>-<name> '
                     'on branch <agent>/<name> from the remote default branch (or $GROK_BASE), sandboxed, no commits. '
@@ -145,7 +160,7 @@ for line in sys.stdin:
         continue  # notifications
     if m == 'initialize':
         reply(i, {'protocolVersion': p.get('protocolVersion', '2025-06-18'), 'capabilities': {'tools': {}},
-                  'serverInfo': {'name': 'weird-code', 'version': '1.3.1'}})
+                  'serverInfo': {'name': 'weird-code', 'version': '1.3.2'}})
     elif m == 'ping':
         reply(i, {})
     elif m == 'tools/list':

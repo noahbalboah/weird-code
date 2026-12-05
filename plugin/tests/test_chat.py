@@ -123,6 +123,22 @@ class Lock(unittest.TestCase):
         json.dump({'pid': dead.pid, 'agent': 'grok', 'chat': SID}, open(path, 'w'))
         self.assertTrue(C.lock(self.tmp, 'gemini', SID)[0])
 
+    def test_held_while_the_cli_outlives_its_runner(self):
+        ok, path = C.lock(self.tmp, 'grok', SID)
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        cli = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            json.dump({'pid': dead.pid, 'child': cli.pid, 'child_start': C.W.started_at(cli.pid), 'agent': 'grok'},
+                      open(path, 'w'))
+            self.assertEqual(C.lock(self.tmp, 'codex', SID), (False, 'Grok is already working here'))
+            # The same pid with another start time is some later process, not the CLI.
+            json.dump({'pid': dead.pid, 'child': cli.pid, 'child_start': 'Mon Jan  1 00:00:00 2001'}, open(path, 'w'))
+            self.assertTrue(C.lock(self.tmp, 'codex', SID)[0])
+        finally:
+            cli.kill()
+            cli.wait()
+
 
 class Run(unittest.TestCase):
     def setUp(self):

@@ -12,6 +12,7 @@
     agent-watch.py --claim NAME SESSION         win the right to tell that session about this run's outcome, once
     agent-watch.py --notice NAME                the message the owning session gets when a run stops
     agent-watch.py --backends                   which agent CLIs are installed, as JSON
+    agent-watch.py --doctor                     the setup check: each CLI installed, signed in, and its models
 Reads ~/.local/state/grok-tasks/<name>/ (written by agent-task.sh): brief.md, meta, pid, events.ndjson, stderr.log,
 exit, diffstat; caches the task's PR in pr.json. One `gh pr list` per repo is cached beside the board snapshot,
 and each task's event summary is reused until its events.ndjson changes size or mtime."""
@@ -29,6 +30,10 @@ AGENTS = {
 }
 MODEL = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$')
 NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,40}$')
+# What a CLI says when the account is out of quota or being slowed down; a bare 429 or 402 is not enough, since
+# paths and line numbers carry those digits too.
+LIMITED = re.compile(r'rate[ _-]?limit|too many requests|quota|usage limit|balance exhausted|payment required'
+                     r'|\b(?:status|http|code|error)\W{0,3}4(?:29|02)\b')
 STUCK_S = 300      # a running task silent this long is shown as stuck
 PR_TTL_S = 60      # how often a repo's PR list is looked up again
 SETTLED_TTL_S = 60       # how often a finished task's diff size is counted again
@@ -60,15 +65,34 @@ def branch_of(d, name):
     return meta_of(d).get('branch') or f'{agent_of(d)}/{name}'
 
 
+def started_at(pid):
+    """When process `pid` started, as ps prints it, or '' when it is gone. A pid is reused after its process ends (and
+    after a restart); a pid with its start time names one process for good."""
+    try:
+        r = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True, timeout=5,
+                           env={**os.environ, 'LC_ALL': 'C'})
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+    return ' '.join(r.stdout.split())
+
+
+def is_process(pid, start=''):
+    """True while `pid` is running and, when its start time was recorded, is still the process that recorded it."""
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        pass  # running, as someone else
+    except (OSError, ValueError, TypeError):
+        return False
+    start = ' '.join(str(start or '').split())
+    return not start or started_at(pid) == start
+
+
 def alive(d):
     pid = rd(d, 'pid').strip()
     if not pid.isdigit():
         return None
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except OSError:
-        return False
+    return is_process(pid, rd(d, 'pidstart'))
 
 
 def tool_summary(e, wt=''):
@@ -508,8 +532,7 @@ def task_json(name):
             'started': started, 'elapsed': int(max(0, ended - started)) if started else 0,
             'activity': activity, 'last': last, 'files': files, 'added': add, 'removed': rem,
             'hit_limit': hit_limit, 'pr': pr, 'repo': m.get('repo', ''), 'dismissed': dismissed, 'owner': m.get('owner', ''), 'worktree': wt if wt and os.path.isdir(wt) else '',
-            'limited': any(k in low for k in ('rate limit', 'rate_limit', '429', '402', 'quota', 'usage limit',
-                                              'balance exhausted'))}
+            'limited': bool(LIMITED.search(low))}
 
 
 def task_detail(name, limit=160):
@@ -575,15 +598,75 @@ def notice(name, lines=8, chars=900):
     ])
 
 
+def is_task(name):
+    """A task's folder holds its meta (or, in the moment before the run writes that, the brief it was started with).
+    The chats' state lives in the same root and is not a task."""
+    d = os.path.join(ROOT, name)
+    return bool(NAME.match(name)) and any(os.path.exists(os.path.join(d, f)) for f in ('meta', 'brief.in.md'))
+
+
 def names():
     if not os.path.isdir(ROOT):
         return []
-    return sorted(os.listdir(ROOT), key=lambda n: -os.path.getmtime(os.path.join(ROOT, n)))
+    return sorted(filter(is_task, os.listdir(ROOT)), key=lambda n: -os.path.getmtime(os.path.join(ROOT, n)))
 
 
 def backends():
     """Each agent and whether its CLI is on PATH."""
     return {a: {**v, 'installed': shutil.which(v['cli']) is not None} for a, v in AGENTS.items()}
+
+
+# A command of each CLI that needs the account and changes nothing: it exits 0 only when signed in. Grok's and
+# Antigravity's also print the models the account can use.
+ACCOUNT_CHECK = {'grok': ['grok', 'models'], 'codex': ['codex', 'login', 'status'], 'gemini': ['agy', 'models']}
+SIGN_IN = {'grok': '`grok login`', 'codex': '`codex login`', 'gemini': '`agy` once in a terminal, and sign in there'}
+
+
+def probe(argv, timeout=30):
+    """(exit code, output) of a short read-only command; (None, why) when it could not run or did not return."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, f'no answer in {timeout}s'
+    except OSError as e:
+        return None, str(e)
+    return r.returncode, (r.stdout.strip() or r.stderr.strip())
+
+
+def doctor():
+    """The setup check as a person reads it: git, gh, and each agent's CLI (installed, version, signed in, and what
+    its account check printed, which for Grok and Antigravity is the model list)."""
+    def agent(a):
+        v = AGENTS[a]
+        if not shutil.which(v['cli']):
+            return f"{v['label']}: not installed. It needs the `{v['cli']}` CLI on PATH; then run {SIGN_IN[a]}."
+        version = (probe([v['cli'], '--version'], 10)[1].splitlines() or ['version unknown'])[0]
+        code, out = probe(ACCOUNT_CHECK[a])
+        if code == 0:
+            said = '\n'.join('    ' + l for l in out.splitlines()[:40])
+            return f"{v['label']}: ready ({version}).\n{said}"
+        why = (out.splitlines() or ['no output'])[-1][:200]
+        if code is None:
+            return f"{v['label']}: installed ({version}), but its account check did not finish: {why}"
+        return f"{v['label']}: installed ({version}), but not signed in: run {SIGN_IN[a]}. It said: {why}"
+
+    def tool(cli, check, missing, failed):
+        if not shutil.which(cli):
+            return missing
+        code, out = probe(check, 15)
+        return f'{cli}: ready.' if code == 0 else failed + f" It said: {(out.splitlines() or ['no output'])[-1][:200]}"
+
+    jobs = [lambda: tool('git', ['git', '--version'], 'git: not installed. Every task needs it.', 'git: not working.'),
+            lambda: tool('gh', ['gh', 'auth', 'status'],
+                         'gh: not installed. Tasks still run; the board cannot show their pull requests.',
+                         'gh: installed, but not signed in (`gh auth login`); the board cannot show pull requests.')]
+    jobs += [lambda a=a: agent(a) for a in AGENTS]
+    with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+        lines = list(ex.map(lambda j: j(), jobs))
+    ready = [AGENTS[a]['label'] for a, l in zip(AGENTS, lines[2:]) if ': ready' in l.splitlines()[0]]
+    last = (f"Ready to take work: {', '.join(ready)}." if ready
+            else 'No agent is ready yet: install and sign in to at least one of the CLIs above.')
+    return '\n\n'.join(["Weir'd Code setup check", *lines, last])
 
 
 def check_start(name, agent, repo):
@@ -593,6 +676,8 @@ def check_start(name, agent, repo):
         return f'unknown agent {agent}: grok, codex or gemini'
     if not shutil.which(AGENTS[agent]['cli']):
         return f"{AGENTS[agent]['label']} needs the `{AGENTS[agent]['cli']}` CLI on PATH, signed in"
+    if os.path.exists(d) and not is_task(name):
+        return f'{name} is not a name a task can take; pick another'
     if os.path.isdir(d) and alive(d):
         return f'{name} is already running'
     if os.path.isdir(d) and meta_of(d).get('repo') and agent_of(d) != agent:
@@ -741,6 +826,8 @@ if __name__ == '__main__':
             os.utime(BOARD, (0, 0))
     elif '--backends' in a:
         print(json.dumps(backends()))
+    elif '--doctor' in a:
+        print(doctor())
     elif '--detail' in a:
         print(json.dumps(task_detail(a[a.index('--detail') + 1])))
     elif '--json' in a:

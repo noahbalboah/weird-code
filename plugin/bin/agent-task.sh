@@ -8,7 +8,7 @@
 #   - runs the agent there headless, sandboxed to that worktree, with no approval prompts it could not answer and no
 #     commits; how much each CLI can enforce differs (see the README's agent table)
 #   - repairs the worktree's .git link afterwards if the run pointed it anywhere else
-#   - writes ~/.local/state/grok-tasks/<name>/{brief.md,meta,pid,events.ndjson,stderr.log,exit,diffstat}; `exit` is
+#   - writes ~/.local/state/grok-tasks/<name>/{brief.md,meta,pid,pidstart,events.ndjson,stderr.log,exit,diffstat}; `exit` is
 #     the completion sentinel. (The folder keeps its first name so tasks from earlier versions stay on the board.)
 # Efficiency: one task per fresh run (never a long resume chain), tight briefs, low max-turns.
 set -u
@@ -30,7 +30,10 @@ rm -f "$state/exit" "$state/diffstat"
 cp "$brief" "$state/brief.md"
 printf 'agent=%s\nrepo=%s\nworktree=%s\nbranch=%s\nmodel=%s\nmax_turns=%s\nstarted=%s\nowner=%s\n' \
   "$agent" "$repo" "$wt" "$branch" "$model" "$turns" "$(date -u +%FT%TZ)" "$owner" >"$state/meta"
+# The pid with its start time: a pid alone is reused once this run is gone, and Stop must never reach a stranger.
+rm -f "$state/pidstart"
 echo $$ >"$state/pid"
+LC_ALL=C ps -o lstart= -p $$ >"$state/pidstart" 2>/dev/null
 command -v "$cli" >/dev/null 2>&1 || { echo "$cli is not installed or not on PATH" >"$state/stderr.log"; echo 127 >"$state/exit"; exit 127; }
 git -C "$repo" fetch -q origin
 base=${GROK_BASE:-$(git -C "$repo" config --get grok.base)}
@@ -46,6 +49,8 @@ relink() {
   [ "$now" = "$admin" ] || echo "worktree .git does not point at $admin (now: ${now:-unreadable})" >>"$state/stderr.log"
 }
 common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
+# Keep the worktrees out of the checkout's own `git status`, in this clone only (nothing tracked changes).
+grep -qxF '.worktrees/' "$common/info/exclude" 2>/dev/null || { mkdir -p "$common/info"; printf '\n.worktrees/\n' >>"$common/info/exclude"; }
 git -C "$repo" worktree repair "$wt" >/dev/null 2>&1
 admin=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)
 case $admin in
@@ -120,8 +125,14 @@ while kill -0 "$apid" 2>/dev/null; do
   mt=$(stat -f %m "$state/events.ndjson" 2>/dev/null || stat -c %Y "$state/events.ndjson" 2>/dev/null || date +%s)
   if [ $(( $(date +%s) - mt )) -gt "$limit" ]; then
     echo "watchdog: no output for over ${limit}s, stopped" >>"$state/stderr.log"
-    kill "$apid" 2>/dev/null
-    sleep 5
+    # The CLI's shells and tools go with it. Started by the plugin, this script leads their process group, so the
+    # group is told to end while this script sits it out; run another way, only the CLI and its children are.
+    if [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ]; then
+      trap '' TERM; kill -TERM 0 2>/dev/null; sleep 5; trap 'exit 143' TERM
+    else
+      pkill -TERM -P "$apid" 2>/dev/null; kill "$apid" 2>/dev/null; sleep 5
+    fi
+    pkill -KILL -P "$apid" 2>/dev/null
     kill -9 "$apid" 2>/dev/null
   fi
 done
@@ -130,5 +141,5 @@ code=$?
 relink
 echo "$code" >"$state/exit"
 git -C "$wt" status --short >"$state/diffstat"
-git -C "$wt" diff --stat >>"$state/diffstat"
+git -C "$wt" diff --stat HEAD >>"$state/diffstat"
 echo "$agent task $name exit $(cat "$state/exit"); state $state"

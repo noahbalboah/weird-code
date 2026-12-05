@@ -17,7 +17,7 @@ const notice = atom({ plugin: 'weird-code', key: 'notice' } as const, '')
 const open = atom({ plugin: 'weird-code', key: 'open' } as const, [] as string[])
 const draft = atom(
   { plugin: 'weird-code', key: 'draft' } as const,
-  { name: '', repo: '', brief: '', followup: '', show: false, model: 'grok-4.7', turns: '150', agent: 'grok' } as AgentDraft,
+  { name: '', repo: '', brief: '', followup: '', show: false, model: 'grok-4.7', turns: '', agent: 'grok' } as AgentDraft,
 )
 const backends = atom({ plugin: 'weird-code', key: 'backends' } as const, {} as {
   [agent: string]: { label: string; cli: string; model: string; installed: boolean }
@@ -259,6 +259,10 @@ function blocks(entries: AgentEntry[]): Block[] {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'weird', description: "Open the Weir'd Code agent pane" })
+    await $.command.register({
+      name: 'weird-setup',
+      description: 'Check which agent CLIs are installed and signed in, and what to run for the rest',
+    })
     await update($, selected, () => '')
     const b = await run($, ['--backends'])
     if (b.exitCode === 0) await update($, backends, () => JSON.parse(b.stdout))
@@ -532,10 +536,11 @@ export const register: Register = on => {
               )}
               {agent === 'grok' && field(
                 'Turn limit',
-                'Big repos need more; a follow-up gets at least 150',
+                'Default is $GROK_MAX_TURNS, else 150; a follow-up gets at least 150',
                 <Select
                   key="new-turns"
                   options={[
+                    { value: '', label: 'Default' },
                     { value: '60', label: '60 turns' },
                     { value: '150', label: '150 turns' },
                     { value: '250', label: '250 turns' },
@@ -550,7 +555,7 @@ export const register: Register = on => {
             <Button key="new-start" label={`Hand ${finalName || 'task'} to ${who}`} variant="primary" onPress={() => start()} />
             <Text dimColor size="footnote">
               {ready
-                ? `in ${finalRepo.split('/').slice(-1)[0]} · ${who}${dr.model ? ` ${dr.model}` : ''}${agent === 'grok' ? ` · ${dr.turns} turns` : ''}`
+                ? `in ${finalRepo.split('/').slice(-1)[0]} · ${who}${dr.model ? ` ${dr.model}` : ''}${agent === 'grok' && dr.turns !== '' ? ` · ${dr.turns} turns` : ''}`
                 : installed
                   ? 'needs a brief and a repo'
                   : `${bk[agent]?.cli ?? agent} is not installed`}
@@ -1005,5 +1010,12 @@ export const register: Register = on => {
     await $.ui.open({ id: PANE, title: TITLE })
 
     return { text: `${TITLE} pane opened.` }
+  })
+
+  on('command.run', { command: 'weird-setup' }, async $ => {
+    const r = await run($, ['--doctor'])
+    const b = await run($, ['--backends'])
+    if (b.exitCode === 0) await update($, backends, () => JSON.parse(b.stdout))
+    return { text: r.exitCode === 0 ? r.stdout.trim() : `The setup check failed: ${r.stderr.trim().slice(0, 300)}` }
   })
 }
