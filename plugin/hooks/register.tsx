@@ -1,6 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
+import { CHAT_LABEL, compose, footer, header, route } from './chat'
+import type { ChatFile } from './chat'
 import { LOGOS } from './logos'
 import type { AgentDetail, AgentDraft, AgentEntry, AgentId, AgentState, AgentTask } from '../types'
 
@@ -135,6 +137,17 @@ const moduleStarted = Date.now() / 1000
 // during it, including one from a button, waits and shares a single follow-up pass.
 let refreshFlight: Promise<void> | null = null
 let refreshAgain = false
+// Turns addressed to an agent (`@grok …`), by turn id, from the turn's start to its first step.
+const routed = new Map<string, { agent: AgentId; message: string }>()
+type ChatEvent = {
+  kind?: string
+  body?: string
+  model?: string
+  effort?: string
+  tokens?: number
+  seconds?: number
+  files?: ChatFile[]
+}
 
 // The moment a run this session started exits, its outcome goes to this session as a prompt of its own: why it
 // stopped, the agent's last words and the diffstat. The claim (a lock file per run) makes it one message per run, and the
@@ -260,6 +273,103 @@ export const register: Register = on => {
   on('session.state', async ($, e, next) => {
     void refresh($)
     return next(e)
+  })
+
+  // A prompt addressed to an agent (`@grok fix the header`) is answered by that agent, working in this folder:
+  // `turn.start` notes the turn, and the turn's first step streams the agent's run as the reply. Claude is not
+  // called for that turn, and the reply is an ordinary message in the transcript, so Claude reads it afterwards.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      const to = route(e.text)
+      if (to) routed.set(e.turnId, to)
+    }
+    return next(e)
+  })
+
+  on('turn.step', async function* ($, e, next) {
+    const to = e.agentId === undefined && e.index === 0 ? routed.get(e.turnId) : undefined
+    if (!to) return yield* next(e)
+    routed.delete(e.turnId)
+    const label = CHAT_LABEL[to.agent]
+    // Text is the reply and is kept; the agent's tool calls and thinking go out as thinking, shown and not kept.
+    let answer = ''
+    let block = -1
+    let last: 'text' | 'thinking' | '' = ''
+    const piece = (kind: 'text' | 'thinking', text: string) => {
+      if (kind !== last) block += 1
+      last = kind
+      if (kind === 'text') answer += text
+      return { kind, index: block, text }
+    }
+    const done = () => ({ turnId: e.turnId, index: e.index, answer, toolUses: [], stopReason: 'end_turn' as const, usage: null })
+
+    if (to.message === '') {
+      yield piece('text', `${header(label, '', '')}Say what you want ${label} to do after \`@${to.agent}\`.`)
+      yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+      return done()
+    }
+    // A failure in here must not fall through to Claude: a hook that throws is skipped and the step goes on beneath.
+    try {
+      const sid = await $.session.id()
+      const cwd = await $.session.cwd()
+      const script = `${$.plugin.root}/bin/agent-chat.py`
+      const mode = await $.state.get({ plugin: 'engine', key: 'mode' }).then(
+        r => r.value,
+        () => undefined,
+      )
+      // Two tries at most: a conversation the CLI no longer has is started again with the whole chat.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const st = await $.process.run(['python3', script, 'state', to.agent, '--chat', sid])
+        const state = (st.exitCode === 0 ? JSON.parse(st.stdout || '{}') : {}) as { conversation?: string; seen?: string }
+        const resumed = typeof state.conversation === 'string' && state.conversation !== '' && typeof state.seen === 'string'
+        let found = resumed ? await $.session.messages({ after: state.seen }) : await $.session.messages({ last: 200 })
+        let isCaughtUp = resumed
+        if ('deny' in found) {
+          found = await $.session.messages({ last: 200 })
+          isCaughtUp = false
+        }
+        const all = 'deny' in found ? [] : found
+        // The last message is this prompt itself.
+        const seen = all.at(-1)?.uuid ?? ''
+        const input = compose(all.slice(0, -1), to.message, label, isCaughtUp)
+        const argv = ['python3', script, 'run', to.agent, cwd, '-', '--chat', sid, '--seen', seen]
+        if (mode === 'plan') argv.push('--read-only')
+        let isLost = false
+        let rest = ''
+        for await (const c of $.process.spawn({ argv, input })) {
+          if (!('text' in c) || c.stream !== 'stdout') continue
+          const lines = (rest + c.text).split('\n')
+          rest = lines.pop() ?? ''
+          for (const line of lines) {
+            if (line.trim() === '') continue
+            let ev: ChatEvent
+            try {
+              ev = JSON.parse(line) as ChatEvent
+            } catch {
+              continue
+            }
+            const body = ev.body ?? ''
+            if (ev.kind === 'start') {
+              const notes = [...(attempt > 0 ? ['new conversation'] : []), ...(mode === 'plan' ? ['read-only'] : [])]
+              yield piece('text', header(label, ev.model ?? '', ev.effort ?? '', notes))
+            } else if (ev.kind === 'text') yield piece('text', body)
+            else if (ev.kind === 'thought') yield piece('thinking', body)
+            else if (ev.kind === 'tool') yield piece('thinking', `\n${body}\n`)
+            else if (ev.kind === 'error')
+              yield piece('text', `${answer === '' ? header(label, '', '') : '\n\n'}> ${body.split('\n').join('\n> ')}\n`)
+            else if (ev.kind === 'lost') isLost = true
+            else if (ev.kind === 'done') yield piece('text', footer(ev.files ?? [], ev.tokens ?? 0, ev.seconds ?? 0))
+          }
+        }
+        if (!isLost) break
+      }
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err)
+      yield piece('text', `${answer === '' ? header(label, '', '') : '\n\n'}> ${label} could not run: ${why.slice(0, 300)}\n`)
+    }
+    if (answer === '') yield piece('text', `${header(label, '', '')}> ${label} did not answer.\n`)
+    yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+    return done()
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
