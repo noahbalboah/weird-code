@@ -2,7 +2,7 @@
 """One agent turn in place, for the chat: `@grok fix the header` in a Claude Code session.
 
   agent-chat.py state <agent> --chat <session id>
-  agent-chat.py run <agent> <repo> <message file> --chat <session id> [--seen <uuid>] [--model M] [--effort E]
+  agent-chat.py run <agent> <repo> <message file, or - for stdin> --chat <session id> [--seen <uuid>] [--model M] [--effort E]
                 [--read-only]
 
 `run` starts the agent's CLI in <repo> itself (no worktree), resuming the conversation this chat already has with
@@ -205,7 +205,7 @@ def run(a):
     if a.effort and a.effort not in EFFORTS[agent]:
         refuse(f"{info['label']} takes effort {', '.join(EFFORTS[agent])}; not {a.effort}.")
     try:
-        message = open(a.message).read()
+        message = sys.stdin.read() if a.message == '-' else open(a.message).read()
     except OSError as e:
         refuse(f'Cannot read the message: {e}')
     ok, held = lock(repo, agent, chat)
