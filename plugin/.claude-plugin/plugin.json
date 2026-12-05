@@ -1,9 +1,20 @@
 {
-  "name": "grok-bridge",
-  "version": "0.10.2",
-  "description": "Hand bounded tasks to Grok Build headless (own worktree, workspace sandbox, no commits) and list, watch, diff and stop them from Claude, with a live pane in the Claude app.",
-  "author": { "name": "noahbalboah" },
+  "name": "weird-code",
+  "version": "1.0.0",
+  "description": "Hand bounded coding tasks to Grok Build, Codex or Gemini (Antigravity) headless: own worktree, sandboxed, no commits. Claude watches, reviews and lands them, with a live pane and hand-off cards in the chat.",
+  "author": {
+    "name": "noahbalboah"
+  },
   "license": "MIT",
-  "keywords": ["grok", "delegation", "agents", "mcp", "pane"],
+  "keywords": [
+    "grok",
+    "codex",
+    "gemini",
+    "antigravity",
+    "delegation",
+    "agents",
+    "mcp",
+    "pane"
+  ],
   "types": "./types/index.d.ts"
 }

@@ -1,28 +1,44 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { GrokDetail, GrokDraft, GrokEntry, GrokState, GrokTask } from '../types'
+import type { AgentDetail, AgentDraft, AgentEntry, AgentId, AgentState, AgentTask } from '../types'
 
-const PANE = 'grok-board'
-const board = atom({ plugin: 'grok-bridge', key: 'board' } as const, [] as GrokTask[])
-const error = atom({ plugin: 'grok-bridge', key: 'error' } as const, '')
-const selected = atom({ plugin: 'grok-bridge', key: 'selected' } as const, '')
-const detail = atom({ plugin: 'grok-bridge', key: 'detail' } as const, null as GrokDetail | null)
-const notice = atom({ plugin: 'grok-bridge', key: 'notice' } as const, '')
+const PANE = 'agent-board'
+const TITLE = "Weir'd Code"
+const board = atom({ plugin: 'weird-code', key: 'board' } as const, [] as AgentTask[])
+const error = atom({ plugin: 'weird-code', key: 'error' } as const, '')
+const selected = atom({ plugin: 'weird-code', key: 'selected' } as const, '')
+const detail = atom({ plugin: 'weird-code', key: 'detail' } as const, null as AgentDetail | null)
+const notice = atom({ plugin: 'weird-code', key: 'notice' } as const, '')
 // Tool-call groups the person expanded in a transcript, by `<task>:<index>`.
-const open = atom({ plugin: 'grok-bridge', key: 'open' } as const, [] as string[])
+const open = atom({ plugin: 'weird-code', key: 'open' } as const, [] as string[])
 const draft = atom(
-  { plugin: 'grok-bridge', key: 'draft' } as const,
-  { name: '', repo: '', brief: '', followup: '', show: false, model: 'grok-4.7', turns: '150' } as GrokDraft,
+  { plugin: 'weird-code', key: 'draft' } as const,
+  { name: '', repo: '', brief: '', followup: '', show: false, model: 'grok-4.7', turns: '150', agent: 'grok' } as AgentDraft,
 )
+const backends = atom({ plugin: 'weird-code', key: 'backends' } as const, {} as {
+  [agent: string]: { label: string; cli: string; model: string; installed: boolean }
+})
+// The models each agent's picker offers; '' leaves the choice to the CLI's own configuration.
+const MODELS: Record<AgentId, { value: string; label: string }[]> = {
+  grok: [
+    { value: 'grok-4.7', label: 'grok-4.7' },
+    { value: 'grok-4.6', label: 'grok-4.6' },
+    { value: 'grok-4.5', label: 'grok-4.5' },
+  ],
+  codex: [{ value: '', label: 'Codex default' }],
+  gemini: [{ value: '', label: 'Antigravity default' }],
+}
+const AGENT_IDS: AgentId[] = ['grok', 'codex', 'gemini']
+const AGENT_LABEL: Record<string, string> = { grok: 'Grok', codex: 'Codex', gemini: 'Gemini' }
 // The pane's new-task view, selected like a task.
 const NEW = '+new'
-const bandOpen = atom({ plugin: 'grok-bridge', key: 'bandOpen' } as const, false)
-const showArchived = atom({ plugin: 'grok-bridge', key: 'showArchived' } as const, false)
+const bandOpen = atom({ plugin: 'weird-code', key: 'bandOpen' } as const, false)
+const showArchived = atom({ plugin: 'weird-code', key: 'showArchived' } as const, false)
 // Tasks this session already asked Claude to review, until they run again: the buttons say Sent and do nothing.
-const reviewSent = atom({ plugin: 'grok-bridge', key: 'reviewSent' } as const, [] as string[])
+const reviewSent = atom({ plugin: 'weird-code', key: 'reviewSent' } as const, [] as string[])
 
-const COLOR: Record<GrokState, string> = {
+const COLOR: Record<AgentState, string> = {
   running: '#4a8cf7',
   stuck: '#e3a008',
   done: '#2fa36b',
@@ -30,7 +46,7 @@ const COLOR: Record<GrokState, string> = {
   review: '#3fb6c8',
   shipped: '#8b5cf6',
 }
-const LABEL: Record<GrokState, string> = {
+const LABEL: Record<AgentState, string> = {
   running: 'Running',
   stuck: 'Needs a look',
   done: 'Ready to review',
@@ -44,13 +60,13 @@ const RECENT_S = 1800
 const dur = (s: number) =>
   s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
 const kilo = (n: number) => (n < 1000 ? `${n}` : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(1)}M`)
-const today = (tasks: GrokTask[], now: number) =>
+const today = (tasks: AgentTask[], now: number) =>
   tasks.filter(t => now - t.started < 86400).reduce((sum, t) => sum + t.tokens, 0)
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 
 // Sizes on a Box are cells; an Svg is measured in CSS pixels, so every glyph is an Svg. SMIL (the spinner) plays only
 // in an interactive Svg.
-function glyph(state: GrokState): string {
+function glyph(state: AgentState): string {
   const c = COLOR[state]
   const body =
     state === 'running'
@@ -71,12 +87,13 @@ function diffBar(add: number, rem: number): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="6" viewBox="0 0 40 6"><rect width="40" height="6" rx="3" fill="#3a3a3a"/><rect width="${g}" height="6" rx="3" fill="#2fa36b"/><rect x="${g}" width="${40 - g}" height="6" rx="3" fill="#e0662f" opacity="${rem ? 1 : 0}"/></svg>`
 }
 
-const reviewPrompt = (name: string, state: GrokState) =>
-  `Grok task ${name}: ${LABEL[state].toLowerCase()}. Review it the grok-delegate way: grok_status for its summary, ` +
-  `grok_diff for what really changed, run the checks in its worktree, then commit, push grok/${name} and open the PR ` +
-  `if it holds up, or send one follow-up or grok_archive it if not. Tell me the outcome in two lines.`
+const reviewPrompt = (t: AgentTask) =>
+  `${t.label} task ${t.name}: ${LABEL[t.state].toLowerCase()}. Review it the agent-delegate way: agent_status for its ` +
+  `summary, agent_diff for what really changed, run the checks in its worktree, then commit, push ${t.branch} and open ` +
+  `the PR if it holds up, or send one follow-up or agent_archive it if not. Tell me the outcome in two lines.`
 
-async function askReview($: EngineInterface, name: string, state: GrokState) {
+async function askReview($: EngineInterface, t: AgentTask) {
+  const name = t.name
   let first = false
   await update($, reviewSent, x => {
     first = !x.includes(name)
@@ -87,18 +104,18 @@ async function askReview($: EngineInterface, name: string, state: GrokState) {
     return
   }
   $.ui.toast(`Sent ${name} to Claude for review`)
-  await $.prompt.submit({ text: reviewPrompt(name, state) })
+  await $.prompt.submit({ text: reviewPrompt(t) })
 }
 
-// A task started from the pane belongs to this session, as one started by Claude's grok_start does.
+// A task started from the pane belongs to this session, as one started by Claude's agent_start does.
 async function run($: EngineInterface, args: string[]) {
-  return $.process.run(['python3', `${$.plugin.root}/bin/grok-watch.py`, ...args], {
+  return $.process.run(['python3', `${$.plugin.root}/bin/agent-watch.py`, ...args], {
     env: { GROK_OWNER: await $.session.id() },
   })
 }
 
 // What each task was at the last read, so the gone-quiet toast fires once, never on every refresh.
-const seen = new Map<string, { running: boolean; state: GrokState }>()
+const seen = new Map<string, { running: boolean; state: AgentState }>()
 // Runs this module already tried to report, by `<task>:<ended>`, so a refused claim is not retried every refresh.
 const reported = new Set<string>()
 // A run that exited longer ago than this (while no session of its owner was open) is not reported late.
@@ -113,18 +130,18 @@ let refreshFlight: Promise<void> | null = null
 let refreshAgain = false
 
 // The moment a run this session started exits, its outcome goes to this session as a prompt of its own: why it
-// stopped, Grok's last words and the diffstat. The claim (a lock file per run) makes it one message per run, and the
+// stopped, the agent's last words and the diffstat. The claim (a lock file per run) makes it one message per run, and the
 // exit file, not this module's memory, decides it, so a run that ended during a reload is still reported.
-async function report($: EngineInterface, t: GrokTask) {
+async function report($: EngineInterface, t: AgentTask) {
   const key = `${t.name}:${t.ended}`
   if (reported.has(key)) return
   reported.add(key)
-  $.ui.toast(`Grok ${t.name}: ${t.why || LABEL[t.state].toLowerCase()}`)
+  $.ui.toast(`${t.label} ${t.name}: ${t.why || LABEL[t.state].toLowerCase()}`)
   const c = await run($, ['--claim', t.name, await $.session.id()])
   if (c.exitCode !== 0) return
   const n = await run($, ['--notice', t.name])
   await update($, reviewSent, x => (x.includes(t.name) ? x : [...x, t.name]))
-  void $.prompt.submit({ text: n.exitCode === 0 ? n.stdout.trim() : reviewPrompt(t.name, t.state) })
+  void $.prompt.submit({ text: n.exitCode === 0 ? n.stdout.trim() : reviewPrompt(t) })
 }
 
 function refresh($: EngineInterface): Promise<void> {
@@ -148,10 +165,10 @@ function refresh($: EngineInterface): Promise<void> {
 async function refreshOnce($: EngineInterface) {
   const r = await run($, ['--json'])
   if (r.exitCode !== 0) {
-    await update($, error, () => r.stderr.slice(0, 200) || 'grok-watch failed')
+    await update($, error, () => r.stderr.slice(0, 200) || 'agent-watch failed')
     return
   }
-  const all = JSON.parse(r.stdout) as GrokTask[]
+  const all = JSON.parse(r.stdout) as AgentTask[]
   // Each session's pane, band, status and toasts show only the tasks it started.
   const sid = await $.session.id()
   const tasks = all.filter(t => t.owner === sid)
@@ -159,7 +176,7 @@ async function refreshOnce($: EngineInterface) {
   for (const t of tasks) {
     const was = seen.get(t.name)
     const quiet = was?.running === true && t.running && was.state === 'running' && t.state === 'stuck'
-    if (quiet) $.ui.toast(`Grok ${t.name} has gone quiet`)
+    if (quiet) $.ui.toast(`${t.label} ${t.name} has gone quiet`)
     seen.set(t.name, { running: t.running, state: t.state })
     if (t.running) await update($, reviewSent, x => (x.includes(t.name) ? x.filter(n => n !== t.name) : x))
     // Settled means the run has stopped in done, failed, or stuck. Eligibility does not depend on this session
@@ -177,11 +194,11 @@ async function refreshOnce($: EngineInterface) {
   if (repo !== '') await update($, draft, x => (x.repo === '' ? { ...x, repo } : x))
   await update($, error, () => '')
   const running = tasks.filter(t => t.running).length
-  $.ui.status(running > 0 ? `Grok: ${running} running` : undefined)
+  $.ui.status(running > 0 ? `Agents: ${running} running` : undefined)
   const name = await read($, selected)
   if (name !== '') {
     const d = await run($, ['--detail', name])
-    if (d.exitCode === 0) await update($, detail, () => JSON.parse(d.stdout) as GrokDetail)
+    if (d.exitCode === 0) await update($, detail, () => JSON.parse(d.stdout) as AgentDetail)
   }
 }
 
@@ -195,13 +212,13 @@ async function action($: EngineInterface, args: string[]) {
   const r = await run($, args)
   const line = (r.exitCode === 0 ? r.stdout : r.stderr).trim().split('\n').pop() || 'done'
   await update($, notice, () => line)
-  $.ui.toast(`Grok: ${line}`)
+  $.ui.toast(line)
   await refresh($)
 }
 
-// Consecutive tool calls fold into one group, so Grok's own words stand out.
+// Consecutive tool calls fold into one group, so the agent's own words stand out.
 type Block = { kind: 'text' | 'thought'; body: string } | { kind: 'tools'; items: string[]; at: number }
-function blocks(entries: GrokEntry[]): Block[] {
+function blocks(entries: AgentEntry[]): Block[] {
   const out: Block[] = []
   entries.forEach((x, i) => {
     const last = out[out.length - 1]
@@ -215,9 +232,10 @@ function blocks(entries: GrokEntry[]): Block[] {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'grok', description: 'Open the Grok pane' })
-    await $.command.register({ name: 'grok-board', description: 'Open the Grok pane' })
+    await $.command.register({ name: 'agents', description: "Open the Weir'd Code agent pane" })
     await update($, selected, () => '')
+    const b = await run($, ['--backends'])
+    if (b.exitCode === 0) await update($, backends, () => JSON.parse(b.stdout))
     void refresh($)
     $.clock.every(5000, () => void refresh($))
 
@@ -232,10 +250,10 @@ export const register: Register = on => {
     const note = await read($, notice)
     const dr = await read($, draft)
     const sent = await read($, reviewSent)
-    const icon = (s: GrokState, px: number) => (
+    const icon = (s: AgentState, px: number) => (
       <Svg source={glyph(s)} alt={LABEL[s]} width={px} height={px} isInteractive={s === 'running' ? true : undefined} />
     )
-    const prChip = (t: GrokTask) =>
+    const prChip = (t: AgentTask) =>
       t.pr.url ? (
         <Link href={t.pr.url} label={`PR #${t.pr.number} · ${(t.pr.state ?? '').toLowerCase()}`} />
       ) : null
@@ -255,15 +273,23 @@ export const register: Register = on => {
       const suggested = slug(dr.brief)
       const finalName = (dr.name.trim() || suggested).replace(/[^a-z0-9-]/g, '-').replace(/^-+/, '')
       const finalRepo = repoChoice === 'other' ? dr.repo.trim() : repoChoice
-      const ready = finalName !== '' && finalRepo !== '' && dr.brief.trim().length >= 20
+      const bk = await read($, backends)
+      const agent: AgentId = dr.agent ?? 'grok'
+      const who = bk[agent]?.label ?? agent
+      const installed = bk[agent]?.installed !== false
+      const ready = finalName !== '' && finalRepo !== '' && dr.brief.trim().length >= 20 && installed
       const start = () => {
+        if (!installed) {
+          void update($, notice, () => `${who} needs the ${bk[agent]?.cli ?? agent} CLI installed and signed in.`)
+          return
+        }
         if (!ready) {
           void update($, notice, () => 'Write a brief of at least a sentence, and pick a repo.')
           return
         }
         void update($, draft, x => ({ ...x, name: '', brief: '' }))
         void pick($, '')
-        void action($, ['--start', finalName, finalRepo, dr.brief.trim(), dr.turns, dr.model])
+        void action($, ['--start', finalName, finalRepo, dr.brief.trim(), agent === 'grok' ? dr.turns : '', dr.model, agent])
       }
       const field = (title: string, hint: string, child: unknown) => (
         <Box flexDirection="column" gap="xs" key={`f-${title}`}>
@@ -282,15 +308,30 @@ export const register: Register = on => {
           </Button>
           <Box flexDirection="column" gap="xs">
             <Text size="title" weight="semibold">
-              New Grok task
+              New task
             </Text>
             <Text dimColor size="footnote">
-              Grok works in its own worktree and never commits. When it finishes, review the diff and land it.
+              The agent works in its own worktree and never commits. When it finishes, Claude reviews the diff and lands it.
             </Text>
           </Box>
           <Box flexDirection="column" gap="md" {...card}>
             {field(
-              'What should Grok do?',
+              'Agent',
+              'Who does the work. It sees only the brief, none of this conversation.',
+              <Select
+                key="new-agent"
+                options={AGENT_IDS.map(a => ({
+                  value: a,
+                  label: `${bk[a]?.label ?? a}${bk[a] && !bk[a].installed ? ` (${bk[a].cli} not installed)` : ''}`,
+                }))}
+                value={agent}
+                onSelect={v =>
+                  void update($, draft, x => ({ ...x, agent: v as AgentId, model: MODELS[v as AgentId][0]?.value ?? '' }))
+                }
+              />,
+            )}
+            {field(
+              `What should ${who} do?`,
               'The problem and its evidence, the files or area, what done looks like, and the checks to run.',
               <Input
                 key="new-brief"
@@ -312,7 +353,7 @@ export const register: Register = on => {
             )}
             {field(
               'Repo',
-              'The checkout Grok branches from; its worktree goes in <repo>/.worktrees.',
+              `The checkout ${who} branches from; its worktree goes in <repo>/.worktrees.`,
               <Box flexDirection="column" gap="xs">
                 <Select
                   key="new-repo"
@@ -345,19 +386,15 @@ export const register: Register = on => {
               )}
               {field(
                 'Model',
-                'Flat subscription: 4.7 unless it misbehaves',
+                agent === 'grok' ? 'Flat subscription: 4.7 unless it misbehaves' : 'Set in the CLI\'s own config',
                 <Select
                   key="new-model"
-                  options={[
-                    { value: 'grok-4.7', label: 'grok-4.7' },
-                    { value: 'grok-4.6', label: 'grok-4.6' },
-                    { value: 'grok-4.5', label: 'grok-4.5' },
-                  ]}
-                  value={dr.model}
+                  options={MODELS[agent]}
+                  value={MODELS[agent].some(m => m.value === dr.model) ? dr.model : (MODELS[agent][0]?.value ?? '')}
                   onSelect={v => void update($, draft, x => ({ ...x, model: v }))}
                 />,
               )}
-              {field(
+              {agent === 'grok' && field(
                 'Turn limit',
                 'Big repos need more; a follow-up gets at least 150',
                 <Select
@@ -374,9 +411,13 @@ export const register: Register = on => {
             </Box>
           </Box>
           <Box flexDirection="row" alignItems="center" gap="sm">
-            <Button key="new-start" label={`Start ${finalName || 'task'}`} variant="primary" onPress={() => start()} />
+            <Button key="new-start" label={`Hand ${finalName || 'task'} to ${who}`} variant="primary" onPress={() => start()} />
             <Text dimColor size="footnote">
-              {ready ? `in ${finalRepo.split('/').slice(-1)[0]} · ${dr.model} · ${dr.turns} turns` : 'needs a brief and a repo'}
+              {ready
+                ? `in ${finalRepo.split('/').slice(-1)[0]} · ${who}${dr.model ? ` ${dr.model}` : ''}${agent === 'grok' ? ` · ${dr.turns} turns` : ''}`
+                : installed
+                  ? 'needs a brief and a repo'
+                  : `${bk[agent]?.cli ?? agent} is not installed`}
             </Text>
           </Box>
           {note !== '' && (
@@ -407,6 +448,11 @@ export const register: Register = on => {
           <Box flexDirection="row" alignItems="center" gap="sm">
             {t && icon(t.state, 16)}
             <Text weight="semibold">{name}</Text>
+            {t && (
+              <Text dimColor size="footnote">
+                {t.label}
+              </Text>
+            )}
             {t && prChip(t)}
           </Box>
           {d === null && <Text dimColor>Loading…</Text>}
@@ -415,7 +461,7 @@ export const register: Register = on => {
               <Box flexDirection="row" alignItems="center" gap="sm">
                 <Svg source={diffBar(d.added, d.removed)} alt={`+${d.added} −${d.removed}`} width={40} height={6} />
                 <Text dimColor size="footnote" tabular>
-                  +{d.added} −{d.removed} · {d.meta.model ?? 'grok'} · {kilo(d.tokens)} tokens · {d.total} steps
+                  +{d.added} −{d.removed} · {d.label}{d.model ? ` ${d.model}` : ''} · {kilo(d.tokens)} tokens · {d.total} steps
                   {d.meta.started ? ` · started ${d.meta.started.replace('T', ' ').replace('Z', ' UTC')}` : ''}
                 </Text>
               </Box>
@@ -439,7 +485,7 @@ export const register: Register = on => {
                     key="review"
                     label={sent.includes(name) ? 'Sent to Claude ✓' : 'Ask Claude to review'}
                     variant="primary"
-                    onPress={() => void askReview($, name, d.state)}
+                    onPress={() => void askReview($, d)}
                   />
                 )}
                 {!d.running && !d.dismissed && (
@@ -460,7 +506,7 @@ export const register: Register = on => {
               {!d.running && d.state !== 'shipped' && (
                 <Input
                   key="followup"
-                  placeholder="Follow up: tell Grok what to change, then press Enter"
+                  placeholder={`Follow up: tell ${d.label} what to change, then press Enter`}
                   submitLabel="Send"
                   value={dr.followup}
                   onInput={v => void update($, draft, x => ({ ...x, followup: v }))}
@@ -537,7 +583,7 @@ export const register: Register = on => {
     const review = live.filter(t => !t.running && (t.state === 'done' || t.state === 'failed' || t.state === 'stuck'))
     const prOpen = live.filter(t => !t.running && t.state === 'review')
     const shipped = live.filter(t => t.state === 'shipped')
-    const card = (t: GrokTask) => {
+    const card = (t: AgentTask) => {
       const changed = t.added > 0 || t.removed > 0
       const sub = t.running && t.activity !== '' ? t.activity : t.state !== 'shipped' ? t.last : ''
       return (
@@ -559,6 +605,9 @@ export const register: Register = on => {
                 {t.name}
               </Button>
             </Box>
+            <Text dimColor size="footnote">
+              {t.label}
+            </Text>
             {prChip(t)}
           </Box>
           <Box flexDirection="row" alignItems="center" gap="sm">
@@ -584,14 +633,14 @@ export const register: Register = on => {
           )}
           {!t.running && !t.dismissed && t.state !== 'shipped' && t.state !== 'review' && (
             <Box flexDirection="row" gap="sm">
-              <Button key={`rv-${t.name}`} label={sent.includes(t.name) ? 'Sent ✓' : 'Review'} variant={sent.includes(t.name) ? undefined : 'primary'} onPress={() => void askReview($, t.name, t.state)} />
+              <Button key={`rv-${t.name}`} label={sent.includes(t.name) ? 'Sent ✓' : 'Review'} variant={sent.includes(t.name) ? undefined : 'primary'} onPress={() => void askReview($, t)} />
               <Button key={`ar-${t.name}`} label="Archive" onPress={() => void action($, ['--dismiss', t.name])} />
             </Box>
           )}
         </Box>
       )
     }
-    const section = (title: string, list: GrokTask[]) =>
+    const section = (title: string, list: AgentTask[]) =>
       list.length === 0 ? null : (
         <Box flexDirection="column" gap="xs" key={`s-${title}`}>
           <Text dimColor size="caption" weight="semibold">
@@ -612,9 +661,9 @@ export const register: Register = on => {
         </Box>
         {err !== '' && <Text color={COLOR.failed}>{err}</Text>}
         {tasks.some(t => t.limited) && (
-          <Text color={COLOR.failed}>Grok reported a rate or usage limit; new tasks may wait or fail.</Text>
+          <Text color={COLOR.failed}>An agent reported a rate or usage limit; new tasks on it may wait or fail.</Text>
         )}
-        {tasks.length === 0 && err === '' && <Text dimColor>No Grok tasks yet.</Text>}
+        {tasks.length === 0 && err === '' && <Text dimColor>No agent tasks yet.</Text>}
         {section('Running', running)}
         {section('Needs review', review)}
         {section('PR open', prOpen)}
@@ -627,12 +676,63 @@ export const register: Register = on => {
             {archivedOn && archived.map(card)}
           </Box>
         )}
-        <Button key="new-open" label="+ New Grok task" variant="primary" onPress={() => void pick($, NEW)} />
+        <Button key="new-open" label="+ New task" variant="primary" onPress={() => void pick($, NEW)} />
         {note !== '' && (
           <Text dimColor size="footnote">
             {note}
           </Text>
         )}
+      </Box>
+    )
+  })
+
+  // A hand-off in the chat: under Claude's agent_start call, a card for the task it started, live from the board.
+  // A click opens that task in the pane, as T3 Code's delegated-task cards do.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const { tool, input, isErrored, isRunning } = e.props
+    if (!tool.startsWith('mcp__plugin_weird-code_') || !tool.endsWith('__agent_start')) return next(e)
+    const row = await next(e)
+    const args = (input ?? {}) as { name?: unknown; agent?: unknown }
+    if (isErrored || isRunning || typeof args.name !== 'string') return row
+    const name = args.name
+    const t = (await read($, board)).find(x => x.name === name)
+    const agentName = t?.label ?? AGENT_LABEL[typeof args.agent === 'string' ? args.agent : 'grok'] ?? 'Agent'
+    const els = $.ui.resolve(e)
+    const { Box, Text, Button } = els
+    // Not every surface draws an Svg; there the card goes without its icon.
+    const Svg = 'Svg' in els ? els.Svg : undefined
+    const state: AgentState = t?.state ?? 'running'
+    const detail = !t
+      ? 'Starting…'
+      : t.running
+        ? `${LABEL[state]} · ${dur(t.elapsed)}${t.activity ? ` · ${short(t.activity, 60)}` : ''}`
+        : `${LABEL[state]}${t.why && state !== 'shipped' && state !== 'review' ? ` · ${t.why}` : ''}`
+    return (
+      <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="#2e2e2e" backgroundColor="#202020" paddingX="sm">
+        {row}
+        <Box flexDirection="row" alignItems="center" gap="sm">
+          {Svg && (
+            <Svg source={glyph(state)} alt={LABEL[state]} width={14} height={14} isInteractive={state === 'running' ? true : undefined} />
+          )}
+          <Box flexGrow={1} flexDirection="column">
+            <Text weight="semibold">
+              Handed to {agentName} · {name}
+            </Text>
+            <Text dimColor size="footnote" wrap="truncate-end">
+              {detail}
+            </Text>
+          </Box>
+          <Button
+            key={`handoff-${name}`}
+            plain
+            onPress={async () => {
+              await pick($, name)
+              await $.ui.open({ id: PANE, title: TITLE })
+            }}
+          >
+            Open ›
+          </Button>
+        </Box>
       </Box>
     )
   })
@@ -646,10 +746,10 @@ export const register: Register = on => {
     const expanded = await read($, bandOpen)
     const openTask = async (n: string) => {
       await pick($, n)
-      await $.ui.open({ id: PANE, title: 'Grok' })
+      await $.ui.open({ id: PANE, title: TITLE })
     }
     // The pane's look in one strip: a quiet card, and each task a pill outlined in its state's colour.
-    const pill = (t: GrokTask) => (
+    const pill = (t: AgentTask) => (
       <Box
         key={`band-${t.name}`}
         flexDirection="row"
@@ -677,7 +777,7 @@ export const register: Register = on => {
     )
     const head = (
       <Box flexDirection="row" alignItems="center" gap="xs" flexShrink={0}>
-        <Text weight="semibold">Grok</Text>
+        <Text weight="semibold">{TITLE}</Text>
         {all.some(t => t.limited) && (
           <Text color={COLOR.failed} size="footnote">
             rate-limited
@@ -728,7 +828,7 @@ export const register: Register = on => {
             </Box>
             {!t.running && t.state !== 'shipped' && t.state !== 'review' && (
               <Box flexDirection="row" gap="xs" flexShrink={0}>
-                <Button key={`band-rv-${t.name}`} plain dimColor={sent.includes(t.name) ? true : undefined} onPress={() => void askReview($, t.name, t.state)}>
+                <Button key={`band-rv-${t.name}`} plain dimColor={sent.includes(t.name) ? true : undefined} onPress={() => void askReview($, t)}>
                   {sent.includes(t.name) ? 'Sent ✓' : 'Review'}
                 </Button>
                 <Button key={`band-ar-${t.name}`} plain dimColor onPress={() => void action($, ['--dismiss', t.name])}>
@@ -742,17 +842,10 @@ export const register: Register = on => {
     )
   })
 
-  on('command.run', { command: 'grok' }, async $ => {
+  on('command.run', { command: 'agents' }, async $ => {
     await pick($, '')
-    await $.ui.open({ id: PANE, title: 'Grok' })
+    await $.ui.open({ id: PANE, title: TITLE })
 
-    return { text: 'Grok pane opened.' }
-  })
-
-  on('command.run', { command: 'grok-board' }, async $ => {
-    await pick($, '')
-    await $.ui.open({ id: PANE, title: 'Grok' })
-
-    return { text: 'Grok pane opened.' }
+    return { text: `${TITLE} pane opened.` }
   })
 }

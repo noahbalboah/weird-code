@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
-"""The Grok task board and its actions, for the grok-bridge pane and a terminal.
-    grok-watch.py                    live board in a terminal (Ctrl-C to stop); --once prints it once
-    grok-watch.py --json             every task, for the pane
-    grok-watch.py --detail NAME      one task with its brief and transcript
-    grok-watch.py --start NAME REPO BRIEF [TURNS] [MODEL]   start a task (BRIEF is the text)
-    grok-watch.py --followup NAME TEXT         one more run on the same worktree with a correction
-    grok-watch.py --stop NAME                  stop a running task
-    grok-watch.py --cleanup NAME               remove a task's worktree and branch once its PR merged
-    grok-watch.py --dismiss NAME / --restore NAME   hide a finished task from the board, or bring it back
-    grok-watch.py --claim NAME SESSION         win the right to tell that session about this run's outcome, once
-    grok-watch.py --notice NAME                the message the owning session gets when a run stops
-Reads ~/.local/state/grok-tasks/<name>/ (written by grok-task.sh): brief.md, meta, pid, events.ndjson, stderr.log,
+"""The Weir'd Code agent board and its actions, for the pane and a terminal.
+    agent-watch.py                    live board in a terminal (Ctrl-C to stop); --once prints it once
+    agent-watch.py --json             every task, for the pane
+    agent-watch.py --detail NAME      one task with its brief and transcript
+    agent-watch.py --start NAME REPO BRIEF [TURNS] [MODEL] [AGENT]   start a task (BRIEF is the text; AGENT is
+                                      grok, codex or gemini, default grok)
+    agent-watch.py --followup NAME TEXT         one more run on the same worktree with a correction
+    agent-watch.py --stop NAME                  stop a running task
+    agent-watch.py --cleanup NAME               remove a task's worktree and branch once its PR merged
+    agent-watch.py --dismiss NAME / --restore NAME   hide a finished task from the board, or bring it back
+    agent-watch.py --claim NAME SESSION         win the right to tell that session about this run's outcome, once
+    agent-watch.py --notice NAME                the message the owning session gets when a run stops
+    agent-watch.py --backends                   which agent CLIs are installed, as JSON
+Reads ~/.local/state/grok-tasks/<name>/ (written by agent-task.sh): brief.md, meta, pid, events.ndjson, stderr.log,
 exit, diffstat; caches the task's PR in pr.json. One `gh pr list` per repo is cached beside the board snapshot,
 and each task's event summary is reused until its events.ndjson changes size or mtime."""
-import fcntl, json, os, re, signal, subprocess, sys, time
+import fcntl, json, os, re, shutil, signal, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.expanduser('~/.local/state/grok-tasks')
 HERE = os.path.dirname(os.path.abspath(__file__))
-TASK = os.path.join(HERE, 'grok-task.sh')
+TASK = os.path.join(HERE, 'agent-task.sh')
+# Each agent: the label people read, the CLI it runs, and its default model ('' lets the CLI choose).
+AGENTS = {
+    'grok': {'label': 'Grok', 'cli': 'grok', 'model': os.environ.get('GROK_MODEL', 'grok-4.7')},
+    'codex': {'label': 'Codex', 'cli': 'codex', 'model': ''},
+    'gemini': {'label': 'Gemini', 'cli': 'agy', 'model': ''},
+}
+MODEL = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$')
 NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,40}$')
 STUCK_S = 300      # a running task silent this long is shown as stuck
 PR_TTL_S = 60      # how often a repo's PR list is looked up again
@@ -39,6 +48,16 @@ def rd(d, f):
 
 def meta_of(d):
     return dict(l.split('=', 1) for l in rd(d, 'meta').splitlines() if '=' in l)
+
+
+def agent_of(d):
+    """The task's agent; tasks from before there was a choice are Grok's."""
+    a = meta_of(d).get('agent', 'grok')
+    return a if a in AGENTS else 'grok'
+
+
+def branch_of(d, name):
+    return meta_of(d).get('branch') or f'{agent_of(d)}/{name}'
 
 
 def alive(d):
@@ -68,6 +87,103 @@ def tool_summary(e, wt=''):
         return 'waiting on a command'
     arg = raw.get('command') or raw.get('target_file') or raw.get('path') or raw.get('pattern') or raw.get('query') or ''
     return f"{tool} {' '.join(rel(arg).split())[:140]}".strip()
+
+
+def rel_to(wt, p):
+    return str(p)[len(wt) + 1:] if wt and str(p).startswith(wt + '/') else str(p)
+
+
+def norm(agent, e, wt=''):
+    """One Codex or Antigravity event as (kind, body, tokens). kind is text, thought, tool, usage, error, or '' to
+    skip; a text or thought body is a piece of a message that the next piece of the same kind continues. Grok's own
+    events are read by scan() and task_detail() directly, which is faster on its long streams."""
+    if agent == 'codex':
+        t = e.get('type', '')
+        item = e.get('item') or {}
+        it = item.get('type', '')
+        if t == 'turn.completed':
+            u = e.get('usage') or {}
+            return 'usage', '', int(u.get('input_tokens', 0)) + int(u.get('output_tokens', 0))
+        if t in ('turn.failed', 'error'):
+            err = e.get('error')
+            msg = err.get('message') if isinstance(err, dict) else (err or e.get('message') or '')
+            return 'error', str(msg), 0
+        if t == 'item.started' and it == 'command_execution':
+            return 'tool', '$ ' + ' '.join(str(item.get('command', '')).split())[:160], 0
+        if t == 'item.completed':
+            # Each completed message is whole, so it starts on a line of its own.
+            if it == 'agent_message':
+                return 'text', '\n' + str(item.get('text', '')), 0
+            if it == 'reasoning':
+                return 'thought', '\n' + str(item.get('text', '')), 0
+            if it == 'file_change':
+                paths = [rel_to(wt, c.get('path', '')) for c in item.get('changes') or [] if isinstance(c, dict)]
+                return 'tool', ('edit ' + ', '.join(paths))[:160], 0
+            if it == 'mcp_tool_call':
+                return 'tool', f"{item.get('server', '')} {item.get('tool', '')}".strip()[:160], 0
+            if it == 'web_search':
+                return 'tool', f"search {item.get('query', '')}"[:160], 0
+        return '', '', 0
+    if agent == 'gemini':
+        ev = e.get('event', '')
+        if ev == 'result':
+            r = e.get('result') or {}
+            u = r.get('usage') or {}
+            tok = int(u.get('input_tokens', 0)) + int(u.get('output_tokens', 0))
+            if r.get('status') not in (None, 'SUCCESS'):
+                return 'error', f"{r.get('status')}: {r.get('error') or ''}".strip(': '), tok
+            return 'usage', '', tok
+        if ev != 'step_update':
+            return '', '', 0
+        s = e.get('step_update') or {}
+        kind = s.get('step_type', '')
+        if kind == 'agent_response' and s.get('text_delta'):
+            return 'text', str(s['text_delta']), 0
+        if kind == 'tool' and s.get('state') == 'DONE':
+            info = s.get('tool_info') or {}
+            name = info.get('name') or s.get('tool_name') or 'tool'
+            params = info.get('parameters') or {}
+            if 'CommandLine' in params:
+                body = '$ ' + ' '.join(str(params['CommandLine']).split())
+            else:
+                arg = next((v for k, v in params.items()
+                            if isinstance(v, str) and ('path' in k.lower() or 'file' in k.lower())), '')
+                body = f"{name} {rel_to(wt, arg)}".strip()
+            if isinstance(info.get('error'), dict):
+                body += f"  ({info['error'].get('message', 'failed')})"
+            return 'tool', body[:160], 0
+    return '', '', 0
+
+
+def scan_generic(agent, ev, wt=''):
+    """scan() for Codex and Antigravity, plus the last error their stream reported."""
+    events, tokens, final, activity, block, kind, error = 0, 0, None, '', [], '', ''
+    for line in (open(ev, 'rb') if os.path.exists(ev) else []):
+        events += 1
+        try:
+            k, body, tok = norm(agent, json.loads(line), wt)
+        except (ValueError, AttributeError, TypeError):
+            continue
+        if tok:
+            # Codex reports each turn's usage; Antigravity's result carries the run's total.
+            if agent == 'gemini':
+                final = tok
+            else:
+                tokens += tok
+        if k == 'error':
+            error = body
+        elif k == 'tool':
+            activity, kind = body, 'tool'
+        elif k == 'text':
+            if kind != 'text':
+                block = []
+            block.append(body)
+            kind = 'text'
+        elif k == 'thought':
+            kind = 'thought'
+    text = ' '.join(''.join(block).split())
+    last = (text[:157] + '…') if len(text) > 160 else text
+    return events, final if final is not None else tokens, activity, last, error
 
 
 def scan(ev, wt=''):
@@ -169,7 +285,8 @@ def prmap():
 
 
 def gh_prs(repo):
-    """One `gh pr list` for `repo`: heads that start with grok/, or (False, {}) when gh fails.
+    """One `gh pr list` for `repo`: heads that start with an agent's prefix (grok/, codex/, gemini/), or (False, {})
+    when gh fails.
 
     `--search head:grok/` is not used. That qualifier is the whole branch name, not a prefix, so it would miss
     `grok/<task>` and the board would forget open PRs."""
@@ -187,7 +304,7 @@ def gh_prs(repo):
     got = {}
     for row in rows:
         head = row.get('headRefName') or ''
-        if head.startswith('grok/'):
+        if head.split('/', 1)[0] in AGENTS:
             got[head] = {'number': row.get('number'), 'state': row.get('state'), 'url': row.get('url')}
     return True, got
 
@@ -210,7 +327,7 @@ def repo_due(repo, ttl, force=False):
 
 
 def repo_prs(repo, ttl, force=False):
-    """PRs whose head starts with grok/, from one `gh pr list` per repo per `ttl`.
+    """PRs whose head starts with an agent prefix, from one `gh pr list` per repo per `ttl`.
 
     None when that call fails: the caller keeps the last answer it stored. `force` asks again."""
     entry = prmap().get(repo) or {}
@@ -260,7 +377,7 @@ def prefetch_prs(ns):
 
 
 def pr_of(d, name, repo, fresh=False, dismissed=False):
-    """The PR whose head is grok/<name>. Read from the per-repo list, which is fetched once per PR_TTL_S
+    """The PR whose head is the task's branch (<agent>/<name>). Read from the per-repo list, which is fetched once per PR_TTL_S
     (ARCHIVED_TTL_S for an archived task; `fresh` asks again). MERGED is kept until a follow-up rewrites brief.md.
     {} when there is none; the last answer when gh fails, so a timeout never wipes it."""
     cache = os.path.join(d, 'pr.json')
@@ -277,7 +394,7 @@ def pr_of(d, name, repo, fresh=False, dismissed=False):
     if found is None:
         pr = old
     else:
-        pr = found.get(f'grok/{name}') or {}
+        pr = found.get(branch_of(d, name)) or {}
         if merged and not pr:
             pr = old
     with open(cache, 'w') as f:
@@ -285,7 +402,7 @@ def pr_of(d, name, repo, fresh=False, dismissed=False):
     return pr
 
 
-def scan_of(name, ev, wt):
+def scan_of(name, ev, wt, agent='grok'):
     """scan(), reused until events.ndjson changes size or mtime. A running task appends, so it is read again."""
     global _scan, _scan_dirty
     if _scan is None:
@@ -296,13 +413,18 @@ def scan_of(name, ev, wt):
     except OSError:
         size, mtime_ns = -1, 0
     hit = _scan.get(name)
-    if isinstance(hit, dict) and hit.get('size') == size and hit.get('mtime_ns') == mtime_ns:
-        return hit['events'], hit['tokens'], hit['activity'], hit['last']
-    events, tokens, activity, last = scan(ev, wt)
-    _scan[name] = {'size': size, 'mtime_ns': mtime_ns, 'events': events, 'tokens': tokens,
-                   'activity': activity, 'last': last}
+    if (isinstance(hit, dict) and hit.get('size') == size and hit.get('mtime_ns') == mtime_ns
+            and hit.get('agent', 'grok') == agent):
+        return hit['events'], hit['tokens'], hit['activity'], hit['last'], hit.get('error', '')
+    if agent == 'grok':
+        events, tokens, activity, last = scan(ev, wt)
+        error = ''
+    else:
+        events, tokens, activity, last, error = scan_generic(agent, ev, wt)
+    _scan[name] = {'size': size, 'mtime_ns': mtime_ns, 'agent': agent, 'events': events, 'tokens': tokens,
+                   'activity': activity, 'last': last, 'error': error}
     _scan_dirty = True
-    return events, tokens, activity, last
+    return events, tokens, activity, last, error
 
 
 def flush_scan(keep):
@@ -349,8 +471,11 @@ def task_json(name):
     err = rd(d, 'stderr.log')
     low = err.lower()
     m = meta_of(d)
+    agent = agent_of(d)
     wt = m.get('worktree', '')
-    events, tokens, activity, last = scan_of(name, ev, wt)
+    events, tokens, activity, last, error = scan_of(name, ev, wt, agent)
+    # Codex and Antigravity report their failures (a usage limit too) in the event stream, not on stderr.
+    low += '\n' + error.lower()
     started = os.path.getmtime(os.path.join(d, 'brief.md')) if os.path.exists(os.path.join(d, 'brief.md')) else 0
     ended = os.path.getmtime(os.path.join(d, 'exit')) if code is not None else time.time()
     idle = int(time.time() - os.path.getmtime(ev)) if os.path.exists(ev) else 0
@@ -365,7 +490,7 @@ def task_json(name):
     elif pr.get('state') == 'OPEN':
         state = 'review'
     elif code == '0' or (code is None and last):
-        # A run stopped from outside (grok_stop, or its process killed) leaves no exit file. When Grok had already
+        # A run stopped from outside (agent_stop, or its process killed) leaves no exit file. When the agent had already
         # said its piece, the orchestrator stopped an idle run: a finished task, not a failure.
         state = 'done'
     else:
@@ -373,8 +498,11 @@ def task_json(name):
     ds = rd(d, 'diffstat')
     files = sum(1 for l in ds.splitlines() if l[:2].strip() and '|' not in l)
     why = why_of(state, code, low, hit_limit, m.get('max_turns', ''), add, rem)
+    if error and why.startswith('exited with code'):
+        why += ': ' + ' '.join(error.split())[:120]
     claimed = os.path.exists(os.path.join(d, f'claimed-{run_id(d)}'))
-    return {'name': name, 'state': state, 'running': running, 'tokens': tokens, 'events': events, 'idle': idle,
+    return {'name': name, 'agent': agent, 'label': AGENTS[agent]['label'], 'model': m.get('model', ''),
+            'branch': branch_of(d, name), 'state': state, 'running': running, 'tokens': tokens, 'events': events, 'idle': idle,
             'exit_code': code, 'ended': ended if code is not None else 0, 'why': why, 'claimed': claimed,
             'started': started, 'elapsed': int(max(0, ended - started)) if started else 0,
             'activity': activity, 'last': last, 'files': files, 'added': add, 'removed': rem,
@@ -388,10 +516,27 @@ def task_detail(name, limit=160):
     d = os.path.join(ROOT, name)
     entries = []
     ev = os.path.join(d, 'events.ndjson')
+    agent = agent_of(d)
+    wt = meta_of(d).get('worktree', '')
     for line in (open(ev, errors='replace') if os.path.exists(ev) else []):
         try:
             e = json.loads(line)
         except ValueError:
+            continue
+        if agent != 'grok':
+            try:
+                k, body, _ = norm(agent, e, wt)
+            except (AttributeError, TypeError):
+                continue
+            if k in ('text', 'thought'):
+                if entries and entries[-1]['kind'] == k:
+                    entries[-1]['body'] += body
+                else:
+                    entries.append({'kind': k, 'body': body})
+            elif k == 'tool':
+                entries.append({'kind': 'tool', 'body': body})
+            elif k == 'error':
+                entries.append({'kind': 'text', 'body': 'Error: ' + body})
             continue
         t = e.get('type')
         if t in ('text', 'thought') and isinstance(e.get('data'), str):
@@ -409,22 +554,22 @@ def task_detail(name, limit=160):
 
 
 def notice(name, lines=8, chars=900):
-    """What the owning session reads when a run stops: the outcome and why, the end of Grok's own words, the
+    """What the owning session reads when a run stops: the outcome and why, the end of the agent's own words, the
     diffstat, and what to do next."""
     t = task_detail(name)
     words = next((x['body'] for x in reversed(t['entries']) if x['kind'] == 'text'), '')
     tail = '\n'.join([l for l in words.splitlines() if l.strip()][-lines:])[-chars:]
     ds = '\n'.join(t['diffstat'].splitlines()[-25:])
     return '\n'.join([
-        f"Grok task {name} stopped: {t['why'] or t['state']}.",
+        f"{t['label']} task {name} stopped: {t['why'] or t['state']}.",
         '',
-        "Grok's last words:",
+        f"{t['label']}'s last words:",
         '\n'.join('> ' + l for l in tail.splitlines()) if tail else '> (nothing)',
         '',
         f"Changes: +{t['added']} \u2212{t['removed']}" + (f"\n{ds}" if ds else ' (none)'),
         '',
-        f"Review it the grok-delegate way: grok_diff for what really changed, run the checks in its worktree, then "
-        f"commit, push grok/{name} and open the PR if it holds up, or send one follow-up or grok_archive it if not. "
+        f"Review it the agent-delegate way: agent_diff for what really changed, run the checks in its worktree, then "
+        f"commit, push {t['branch']} and open the PR if it holds up, or send one follow-up or agent_archive it if not. "
         f"If it is running again by now, a follow-up already went out: leave it. Tell me the outcome in two lines.",
     ])
 
@@ -435,13 +580,34 @@ def names():
     return sorted(os.listdir(ROOT), key=lambda n: -os.path.getmtime(os.path.join(ROOT, n)))
 
 
-def spawn(name, repo, brief_text, turns='150', model=''):
+def backends():
+    """Each agent and whether its CLI is on PATH."""
+    return {a: {**v, 'installed': shutil.which(v['cli']) is not None} for a, v in AGENTS.items()}
+
+
+def check_start(name, agent, repo):
+    """Why a new task cannot start, or ''."""
+    d = os.path.join(ROOT, name)
+    if agent not in AGENTS:
+        return f'unknown agent {agent}: grok, codex or gemini'
+    if not shutil.which(AGENTS[agent]['cli']):
+        return f"{AGENTS[agent]['label']} needs the `{AGENTS[agent]['cli']}` CLI on PATH, signed in"
+    if os.path.isdir(d) and alive(d):
+        return f'{name} is already running'
+    if os.path.isdir(d) and meta_of(d).get('repo') and agent_of(d) != agent:
+        return f'{name} is already a {AGENTS[agent_of(d)]["label"]} task; pick another name'
+    if not os.path.exists(os.path.join(repo, '.git')):
+        return f'not a git checkout: {repo}'
+    return ''
+
+
+def spawn(name, repo, brief_text, turns='', model='', agent='grok'):
     d = os.path.join(ROOT, name)
     os.makedirs(d, exist_ok=True)
     bf = os.path.join(d, 'brief.in.md')
     with open(bf, 'w') as f:
         f.write(brief_text)
-    subprocess.Popen(['sh', TASK, repo, name, bf, turns] + ([model] if model else []), stdin=subprocess.DEVNULL,
+    subprocess.Popen(['sh', TASK, agent, repo, name, bf, turns, model], stdin=subprocess.DEVNULL,
                      stdout=open(os.path.join(d, 'runner.log'), 'w'), stderr=subprocess.STDOUT, start_new_session=True)
 
 
@@ -453,14 +619,14 @@ def act(argv):
     d = os.path.join(ROOT, name)
     if cmd == '--start':
         repo, brief = argv[2], argv[3]
-        turns = argv[4] if len(argv) > 4 and argv[4].isdigit() else '150'
-        model = argv[5] if len(argv) > 5 and re.match(r'^grok-[a-z0-9.-]+$', argv[5]) else ''
-        if os.path.isdir(d) and alive(d):
-            sys.exit(f'{name} is already running')
-        if not os.path.exists(os.path.join(repo, '.git')):
-            sys.exit(f'not a git checkout: {repo}')
-        spawn(name, repo, brief, turns, model)
-        print(f'started {name}')
+        turns = argv[4] if len(argv) > 4 and argv[4].isdigit() else ''
+        model = argv[5] if len(argv) > 5 and MODEL.match(argv[5]) else ''
+        agent = argv[6] if len(argv) > 6 and argv[6] else 'grok'
+        why = check_start(name, agent, repo)
+        if why:
+            sys.exit(why)
+        spawn(name, repo, brief, turns, model, agent)
+        print(f"started {name} on {AGENTS[agent]['label']}")
     elif cmd == '--followup':
         m = meta_of(d)
         if alive(d):
@@ -469,7 +635,9 @@ def act(argv):
             sys.exit(f'{name} has no recorded repo')
         text = (f"{rd(d, 'brief.md').strip()}\n\n---\nFollow-up from the reviewer, on top of the changes already in this "
                 f"worktree:\n{argv[2]}")
-        spawn(name, m['repo'], text, str(max(int(m.get('max_turns') or 0), 150)))
+        agent = agent_of(d)
+        turns = str(max(int(m.get('max_turns') or 0), 150)) if agent == 'grok' else ''
+        spawn(name, m['repo'], text, turns, m.get('model', ''), agent)
         print(f'follow-up started for {name}')
     elif cmd == '--claim':
         # One session wins the right to ask Claude for a review of this run's outcome: an exclusive create.
@@ -479,7 +647,7 @@ def act(argv):
         if owner and len(argv) > 2 and argv[2] and argv[2] != owner:
             sys.exit('another session started this task')
         # Someone is already handling this outcome, and asking Claude again only repeats that work: the task was
-        # archived, its run was stopped from outside (no exit file), or a PR from grok/<name> already exists.
+        # archived, its run was stopped from outside (no exit file), or a PR from its branch already exists.
         if os.path.exists(os.path.join(d, 'dismissed')):
             sys.exit('archived')
         if not rd(d, 'exit').strip():
@@ -523,7 +691,7 @@ def act(argv):
             r = subprocess.run(['git', '-C', repo, 'worktree', 'remove', wt], capture_output=True, text=True)
             if r.returncode != 0:
                 sys.exit(f'worktree not removed: {r.stderr.strip()[:200]}')
-        subprocess.run(['git', '-C', repo, 'branch', '-D', f'grok/{name}'], capture_output=True)
+        subprocess.run(['git', '-C', repo, 'branch', '-D', branch_of(d, name)], capture_output=True)
         print(f'cleaned up {name}')
 
 
@@ -550,14 +718,14 @@ def board_json():
 
 
 def row(t):
-    return (f"{t['name']:<18} {t['state']:<8} {t['elapsed'] // 60:>3}m  +{t['added']} -{t['removed']}  "
+    return (f"{t['name']:<18} {t['label']:<7} {t['state']:<8} {t['elapsed'] // 60:>3}m  +{t['added']} -{t['removed']}  "
             f"{t['tokens'] // 1000}k tok\n    {t['activity'] if t['running'] else t['last']}")
 
 
 def board():
     ns = names()
     prefetch_prs(ns)
-    out = [time.strftime('Grok tasks  %H:%M:%S'), '']
+    out = [time.strftime("Weir'd Code tasks  %H:%M:%S"), '']
     out += [row(task_json(n)) for n in ns] or ['(no tasks yet)']
     flush_scan(set(ns))
     return '\n'.join(out)
@@ -570,6 +738,8 @@ if __name__ == '__main__':
         # The pane refreshes right after a button and should see what it did: age the shared snapshot out.
         if os.path.exists(BOARD):
             os.utime(BOARD, (0, 0))
+    elif '--backends' in a:
+        print(json.dumps(backends()))
     elif '--detail' in a:
         print(json.dumps(task_detail(a[a.index('--detail') + 1])))
     elif '--json' in a:
