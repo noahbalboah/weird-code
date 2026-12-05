@@ -143,7 +143,7 @@ for line in sys.stdin:
         continue  # notifications
     if m == 'initialize':
         reply(i, {'protocolVersion': p.get('protocolVersion', '2025-06-18'), 'capabilities': {'tools': {}},
-                  'serverInfo': {'name': 'weird-code', 'version': '1.0.0'}})
+                  'serverInfo': {'name': 'weird-code', 'version': '1.1.0'}})
     elif m == 'ping':
         reply(i, {})
     elif m == 'tools/list':
