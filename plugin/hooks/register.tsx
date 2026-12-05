@@ -1,6 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
+import { LOGOS } from './logos'
 import type { AgentDetail, AgentDraft, AgentEntry, AgentId, AgentState, AgentTask } from '../types'
 
 const PANE = 'agent-board'
@@ -31,9 +32,6 @@ const MODELS: Record<AgentId, { value: string; label: string }[]> = {
 }
 const AGENT_IDS: AgentId[] = ['grok', 'codex', 'gemini']
 const AGENT_LABEL: Record<string, string> = { grok: 'Grok', codex: 'Codex', gemini: 'Gemini' }
-// Each agent's logo (assets/<file>.svg), read once per session start. Codex is OpenAI's.
-const LOGO_FILE: Record<string, string> = { grok: 'grok', codex: 'openai', gemini: 'gemini' }
-const logos = atom({ plugin: 'weird-code', key: 'logos' } as const, {} as { [agent: string]: string })
 // The pane's new-task view, selected like a task.
 const NEW = '+new'
 const bandOpen = atom({ plugin: 'weird-code', key: 'bandOpen' } as const, false)
@@ -251,9 +249,6 @@ export const register: Register = on => {
     await update($, selected, () => '')
     const b = await run($, ['--backends'])
     if (b.exitCode === 0) await update($, backends, () => JSON.parse(b.stdout))
-    const read_ = async (f: string) => $.fs.read(`${$.plugin.root}/assets/${f}.svg`).catch(() => '')
-    const svgs = await Promise.all(Object.entries(LOGO_FILE).map(async ([a, f]) => [a, await read_(f)] as const))
-    await update($, logos, () => Object.fromEntries(svgs.filter(([, v]) => v !== '')))
     void refresh($)
     $.clock.every(5000, () => void refresh($))
 
@@ -275,7 +270,7 @@ export const register: Register = on => {
     const note = await read($, notice)
     const dr = await read($, draft)
     const sent = await read($, reviewSent)
-    const lg = await read($, logos)
+    const lg = LOGOS
     const logo = (agent: string, px: number) =>
       lg[agent] ? <Svg source={lg[agent]} alt={AGENT_LABEL[agent] ?? agent} width={px} height={px} /> : null
     const icon = (s: AgentState, px: number) => (
@@ -729,7 +724,7 @@ export const register: Register = on => {
     // Not every surface draws an Svg; there the row goes without the logo and its dot.
     const Svg = 'Svg' in els ? els.Svg : undefined
     const agentId = t?.agent ?? (typeof args.agent === 'string' ? args.agent : 'grok')
-    const mark = (await read($, logos))[agentId]
+    const mark = LOGOS[agentId]
     const state: AgentState = t?.state ?? 'running'
     const title = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : name
     const status = !t ? 'Starting' : state === 'failed' && t.why ? `${LABEL[state]} · ${t.why}` : LABEL[state]
@@ -754,7 +749,8 @@ export const register: Register = on => {
         hover={{ backgroundColor: '#1c1c1c' }}
       >
         {Svg && (
-          <Box position="relative" width={30} height={30} flexShrink={0} alignItems="center" justifyContent="center">
+          // Sized by the logo (Svg sizes are pixels; a Box's width and height count cells).
+          <Box position="relative" flexShrink={0}>
             {mark ? (
               <Svg source={mark} alt={agentName} width={26} height={26} />
             ) : (
@@ -789,7 +785,7 @@ export const register: Register = on => {
     if (e.props.hasSurvey || tasks.length === 0) return next(e)
     const { Box, Text, Svg, Button } = $.ui.resolve(e)
     const expanded = await read($, bandOpen)
-    const bandLogos = await read($, logos)
+    const bandLogos = LOGOS
     const openTask = async (n: string) => {
       await pick($, n)
       await $.ui.open({ id: PANE, title: TITLE })
