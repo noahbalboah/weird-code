@@ -85,7 +85,8 @@ def tool_summary(e, wt=''):
         return f"grep {raw.get('pattern') or raw.get('query') or ''}"[:160]
     if tool == 'get_command_or_subagent_output':
         return 'waiting on a command'
-    arg = raw.get('command') or raw.get('target_file') or raw.get('path') or raw.get('pattern') or raw.get('query') or ''
+    arg = (raw.get('command') or raw.get('target_file') or raw.get('file_path') or raw.get('path') or raw.get('pattern')
+           or raw.get('query') or '')
     return f"{tool} {' '.join(rel(arg).split())[:140]}".strip()
 
 
