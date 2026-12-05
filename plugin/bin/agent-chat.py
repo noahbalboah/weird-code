@@ -120,20 +120,29 @@ def lock(repo, agent='', chat=''):
         except FileExistsError:
             try:
                 held = json.load(open(path))
-                os.kill(int(held['pid']), 0)
+            except (OSError, ValueError):
+                held = {}
+            # Held while the runner or the CLI it started is still running: a runner killed outright leaves its CLI
+            # working in the folder.
+            if isinstance(held, dict) and any(W.is_process(held.get(k), held.get(k + '_start')) for k in ('pid', 'child')):
                 return False, f"{W.AGENTS.get(held.get('agent'), {}).get('label', 'an agent')} is already working here"
-            except (ValueError, KeyError, TypeError, ProcessLookupError, FileNotFoundError):
-                try:
-                    os.remove(path)
-                except FileNotFoundError:
-                    pass
-                continue
-            except PermissionError:
-                return False, 'another agent is already working here'
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            continue
         with os.fdopen(fd, 'w') as f:
-            json.dump({'pid': os.getpid(), 'agent': agent, 'chat': chat}, f)
+            json.dump(holder(agent, chat), f)
         return True, path
     return False, 'another agent is already working here'
+
+
+def holder(agent, chat, child=None):
+    """What the lock file says: who holds it, as pids with their start times."""
+    h = {'pid': os.getpid(), 'pid_start': W.started_at(os.getpid()), 'agent': agent, 'chat': chat}
+    if child:
+        h.update(child=child, child_start=W.started_at(child))
+    return h
 
 
 def snapshot(repo):
@@ -225,8 +234,9 @@ def run(a):
     child = subprocess.Popen(argv_for(agent, repo, message, conv, model, effort, a.read_only), cwd=repo,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=open(os.path.join(d, agent + '.stderr.log'), 'w'), start_new_session=True)
+    W.dump_json(held, holder(agent, chat, child.pid))
 
-    def stop(code):
+    def end_child():
         # The CLI leads its own process group, so its shells and tools go with it.
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
@@ -238,6 +248,9 @@ def run(a):
                 break
             except subprocess.TimeoutExpired:
                 continue
+
+    def stop(code):
+        end_child()
         try:
             os.remove(held)
         except OSError:
@@ -248,7 +261,8 @@ def run(a):
         signal.signal(sig, lambda *_: stop(143))
 
     limit = int(os.environ.get('GROK_IDLE_LIMIT') or 1800)
-    raw = open(os.path.join(d, agent + '.events.ndjson'), 'a')
+    # The CLI's own stream for this turn, kept for a look when a reply goes wrong; each turn replaces the last.
+    raw = open(os.path.join(d, agent + '.events.ndjson'), 'w')
     tokens, said, went_quiet, buf = 0, False, False, b''
     fd = child.stdout.fileno()
     try:
@@ -282,10 +296,7 @@ def run(a):
         stop(141)  # the chat went away
     if went_quiet:
         emit({'kind': 'error', 'body': f"{info['label']} wrote nothing for {limit // 60} minutes and was stopped."})
-        try:
-            os.killpg(child.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
+        end_child()
     code = child.wait()
     try:
         os.remove(held)
