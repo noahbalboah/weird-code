@@ -4,6 +4,8 @@ import { compose, footer, handoff, route } from './chat'
 
 const SID = 'f7188f36-cd71-400a-844a-9497b87ebc21'
 const line = (o: unknown) => `${JSON.stringify(o)}\n`
+// What `agent-chat.py state` prints for an agent with no conversation in this chat yet.
+const NO_STATE = { exitCode: 0, stdout: '{}', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
 
 test('route: an agent name as the first word addresses it, in any case; lookalikes do not', async () => {
   expect(route('@grok fix the header')).toEqual({ agent: 'grok', message: 'fix the header' })
@@ -47,7 +49,7 @@ test('a turn addressed to an agent is answered from its run, and Claude is not a
       { role: 'user', text: '@grok fix it', toolUses: [], uuid: 'u2' },
     ],
   }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '{}', stderr: '' } }))
+  on('process.run', () => ({ value: NO_STATE }))
   on('process.spawn', async function* (_, e) {
     sent = e
     yield { stream: 'stdout' as const, text: line({ kind: 'start', label: 'Grok', model: 'grok-4.7', effort: 'high', resumed: false }) }
@@ -84,6 +86,35 @@ test('a turn addressed to an agent is answered from its run, and Claude is not a
   expect(plain).toEqual([{ kind: 'text', index: 0, text: 'claude' }])
 })
 
+test('words after a tool call or a thought start a new paragraph; pieces of one message stay joined', async ($, on) => {
+  on('session.id', () => ({ value: SID }))
+  on('session.cwd', () => ({ value: '/r' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: '@grok look', toolUses: [], uuid: 'u1' }] }))
+  on('process.run', () => ({ value: NO_STATE }))
+  on('process.spawn', async function* () {
+    const out = [
+      { kind: 'start', label: 'Grok', model: 'grok-4.7', effort: '', resumed: false },
+      { kind: 'thought', body: 'hm' },
+      { kind: 'text', body: 'I will' },
+      { kind: 'text', body: ' look.' },
+      { kind: 'tool', body: '$ ls' },
+      { kind: 'text', body: 'Found it.' + String.fromCharCode(10) },
+      { kind: 'thought', body: 'next' },
+      { kind: 'text', body: 'Done.' },
+      { kind: 'done', code: 0, tokens: 10, seconds: 1, files: [] },
+    ]
+    yield { stream: 'stdout' as const, text: out.map(line).join('') }
+    return { value: { code: 0, signal: null } }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  await $.turn.start({ text: '@grok look', turnId: 't1' })
+  const chunks = []
+  for await (const c of $.turn.step({ turnId: 't1', index: 0, model: 'claude', messageCount: 1 })) chunks.push(c)
+  expect(chunks.flatMap(c => (c.kind === 'text' ? [c.text] : [])).join('')).toBe(
+    '**Grok** · grok-4.7\n\nI will look.\n\nFound it.\n\nDone.\n\n---\nNo files changed · 10 tokens · 1s\n',
+  )
+})
+
 test('an agent name with no message asks for one and starts nothing', async ($, on) => {
   let spawned = 0
   on('process.spawn', async function* () {
@@ -102,7 +133,7 @@ test('a refused run says why in the reply', async ($, on) => {
   on('session.id', () => ({ value: SID }))
   on('session.cwd', () => ({ value: '/r' }))
   on('session.messages', () => ({ value: [{ role: 'user', text: '@gemini hi', toolUses: [], uuid: 'u1' }] }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '{}', stderr: '' } }))
+  on('process.run', () => ({ value: NO_STATE }))
   on('process.spawn', async function* () {
     yield { stream: 'stdout' as const, text: line({ kind: 'error', body: 'Gemini needs the `agy` CLI on PATH, signed in.' }) }
     return { value: { code: 2, signal: null } }
@@ -121,7 +152,7 @@ test('a run that throws is reported in the reply and never reaches Claude', asyn
   on('session.id', () => ({ value: SID }))
   on('session.cwd', () => ({ value: '/r' }))
   on('session.messages', () => ({ value: [{ role: 'user', text: '@grok hi', toolUses: [], uuid: 'u1' }] }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '{}', stderr: '' } }))
+  on('process.run', () => ({ value: NO_STATE }))
   on('process.spawn', async function* () {
     throw new Error('spawn refused')
   })
